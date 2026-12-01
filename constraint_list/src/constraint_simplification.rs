@@ -2035,545 +2035,935 @@ fn restore_plonk_constraints(
 //     }
 // }
 
-// fn variables_optimization_cadical(
-//     storage: &mut ConstraintStorage,
-//     expression: &[(usize, BTreeMap<usize, BigInt>, usize)],
-//     cluster: &[usize],
-//     aux_signals: &mut BTreeMap<(usize, usize, BigInt, BigInt), usize>,
-//     next_aux: &mut usize,
-//     non_linear_map: &mut SignalToConstraints,
-//     field: &BigInt,
-//     cluster_id: usize,
-//     auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
-// ) {
-//     let mut constraints_ids = Vec::new();
-//     let mut coeffs_and_vars: Vec<(usize, BigInt)> = Vec::new();
-
-//     for &expression_id in cluster {
-//         let constraint_id = expression[expression_id].0;
-
-//         if !constraints_ids.contains(&constraint_id) {
-//             constraints_ids.push(constraint_id);
-//         }
-
-//         for (var, coeff) in &expression[expression_id].1 {
-//             if *var == 0 || coeff == &BigInt::from(0) {
-//                 continue;
-//             }
-
-//             let pair = (*var, coeff.clone());
-
-//             if !coeffs_and_vars.contains(&pair) {
-//                 coeffs_and_vars.push(pair);
-//             }
-//         }
-//     }
-
-//     let mut vars_per_expression: Vec<Vec<bool>> = Vec::new();
-
-//     for &expression_id in cluster {
-//         let expression_coeffs = &expression[expression_id].1;
-//         let mut v = Vec::new();
-
-//         for (var, coeff) in &coeffs_and_vars {
-//             let present = expression_coeffs.get(var) == Some(coeff);
-//             v.push(present);
-//         }
-
-//         vars_per_expression.push(v);
-//     }
-
-//     let mut bound = cluster.len();
-
-//     for &expression_id in cluster {
-//         bound += expression[expression_id].2;
-//     }
-
-//     let mut solver: CadicalSolver<Timeout> = CadicalSolver::default();
-
-//     // SAT variable 1 == TRUE and -1 == FALSE
-//     solver.add_clause([1]);
-//     let mut next_sat_var: i32 = 2;
-
-//     // Create a new SAT var
-//     macro_rules! new_sat_var {
-//         () => {{
-//             let var = next_sat_var;
-//             next_sat_var += 1;
-//             var
-//         }};
-//     }
-
-//     // Create a SAT var equivalent to the conjunction
-//     macro_rules! sat_and {
-//         ($lits:expr) => {{
-//             let lits: Vec<i32> = $lits;
-//             if lits.is_empty() {
-//                 1
-//             } else if lits.len() == 1 {
-//                 lits[0]
-//             } else {
-//                 let result = new_sat_var!();
-//                 for lit in &lits {
-//                     solver.add_clause([-result, *lit]);
-//                 }
-//                 let mut clause = vec![result];
-
-//                 for lit in &lits {
-//                     clause.push(-*lit);
-//                 }
-//                 solver.add_clause(clause);
-//                 result
-//             }
-//         }};
-//     }
-
-//     macro_rules! sat_or {
-//         ($lits:expr) => {{
-//             let lits: Vec<i32> = $lits;
-
-//             if lits.is_empty() {
-//                 -1
-//             } else if lits.len() == 1 {
-//                 lits[0]
-//             } else {
-//                 let result = new_sat_var!();
-
-//                 for lit in &lits {
-//                     solver.add_clause([-*lit, result]);
-//                 }
-
-//                 let mut clause = vec![-result];
-
-//                 for lit in &lits {
-//                     clause.push(*lit);
-//                 }
-
-//                 solver.add_clause(clause);
-
-//                 result
-//             }
-//         }};
-//     }
-
-//     macro_rules! sat_xor {
-//         ($a:expr, $b:expr) => {{
-//             let a = $a;
-//             let b = $b;
-
-//             let result = new_sat_var!();
-
-//             solver.add_clause([a, b, -result]);
-//             solver.add_clause([-a, -b, -result]);
-//             solver.add_clause([a, -b, result]);
-//             solver.add_clause([-a, b, result]);
-
-//             result
-//         }};
-//     }
-
-//     let rows_expr = cluster.len();
-//     let cols_expr = bound;
-//     let mut expr_use_vars = Vec::new();
-
-//     for e in 0..rows_expr {
-//         for c in 0..cols_expr {
-//             let var = new_sat_var!();
-//             expr_use_vars.push(var);
-//         }
-//     }
-
-//     let get_expr_uses = |r: usize, c: usize| expr_use_vars[r * cols_expr + c];
-
-//     let rows_vars = bound;
-//     let cols_vars = coeffs_and_vars.len() + bound;
-
-//     let mut vars_composition = Vec::new();
-
-//     for v in 0..rows_vars {
-//         for c in 0..cols_vars {
-//             let var = new_sat_var!();
-//             vars_composition.push(var);
-//         }
-//     }
-
-//     let get_v_composition = |r: usize, c: usize| vars_composition[r * cols_vars + c];
-
-//     // non_empty
-//     let mut row_nonempty = Vec::new();
-
-//     for v in 0..rows_vars {
-//         let mut lits = Vec::new();
-
-//         for c in 0..cols_vars {
-//             lits.push(get_v_composition(v, c));
-//         }
-
-//         row_nonempty.push(sat_or!(lits));
-//     }
-
-//     // Empty or formed with exactly 2 variables
-//     for v in 0..rows_vars {
-//         // At most 2 variables
-//         for c in 0..cols_vars {
-//             let c_used = get_v_composition(v, c);
-
-//             for c_next in c + 1..cols_vars {
-//                 let c_next_used = get_v_composition(v, c_next);
-//                 for c_not in c_next + 1..cols_vars {
-//                     let c_not_used = get_v_composition(v, c_not);
-//                     solver.add_clause([-c_used, -c_next_used, -c_not_used]);
-//                 }
-//             }
-//         }
-
-//         // At least 2
-//         for c in 0..cols_vars {
-//             let current = get_v_composition(v, c);
-//             let mut another_used = Vec::new();
-
-//             for other_c in 0..cols_vars {
-//                 if other_c != c {
-//                     another_used.push(get_v_composition(v, other_c));
-//                 }
-//             }
-
-//             let another_used = sat_or!(another_used);
-//             solver.add_clause([-row_nonempty[v], -current, another_used]);
-//         }
-
-//         // If non empty, it is used by someone
-//         let mut used_by_another_var = Vec::new();
-
-//         for next_var in (v + 1)..rows_vars {
-//             let uses_v = get_v_composition(next_var, coeffs_and_vars.len() + v);
-
-//             used_by_another_var.push(uses_v);
-//         }
-
-//         let mut used_by_final_expr = Vec::new();
-
-//         for e in 0..rows_expr {
-//             let uses_v = get_expr_uses(e, v);
-//             used_by_final_expr.push(uses_v);
-//         }
-
-//         let mut used_by_someone = used_by_another_var;
-//         used_by_someone.extend(used_by_final_expr);
-
-//         let used_by_someone = sat_or!(used_by_someone);
-
-//         solver.add_clause([-row_nonempty[v], used_by_someone]);
-
-//         // Cannot exist 2 variables with the same composition
-//         for next in (v + 1)..rows_vars {
-//             let mut different = Vec::new();
-
-//             for c in 0..cols_vars {
-//                 let comp_v = get_v_composition(v, c);
-//                 let comp_next = get_v_composition(next, c);
-
-//                 different.push(sat_xor!(comp_v, comp_next));
-//             }
-
-//             let different = sat_or!(different);
-//             solver.add_clause([-row_nonempty[v], different]);
-//         }
-
-//         // First appear the variables that only use factors.
-//         let mut uses_another_var = Vec::new();
-
-//         for c in coeffs_and_vars.len()..v {
-//             let comp_v = get_v_composition(v, c);
-//             uses_another_var.push(comp_v);
-//         }
-
-//         let uses_another_var = sat_or!(uses_another_var);
-
-//         for next in (v + 1)..rows_vars {
-//             let mut next_var_uses_another_var = Vec::new();
-//             let mut next_is_empty = Vec::new();
-
-//             for c in coeffs_and_vars.len()..next {
-//                 let comp_next = get_v_composition(next, c);
-//                 next_var_uses_another_var.push(comp_next);
-//                 next_is_empty.push(-comp_next);
-//             }
-
-//             let next_var_uses_another_var = sat_or!(next_var_uses_another_var);
-//             let next_is_empty = sat_and!(next_is_empty);
-
-//             solver.add_clause([-uses_another_var, next_is_empty, next_var_uses_another_var]);
-//         }
-
-//         // Two terms with the same variables cannot be used in the same variable.
-//         for first in 0..coeffs_and_vars.len() {
-//             for second in (first + 1)..coeffs_and_vars.len() {
-//                 if coeffs_and_vars[first].0 == coeffs_and_vars[second].0 {
-//                     solver
-//                         .add_clause([-get_v_composition(v, first), -get_v_composition(v, second)]);
-//                 }
-//             }
-//         }
-//     }
-
-//     // Empty vars
-//     let mut empty = Vec::new();
-
-//     for v in 0..rows_vars {
-//         empty.push(-row_nonempty[v]);
-//     }
-
-//     // Ordered by maximum column
-//     for var in 0..rows_vars.saturating_sub(1) {
-//         for c in 0..cols_vars {
-//             let mut clause = Vec::new();
-//             clause.push(-get_v_composition(var, c));
-
-//             for k in c..cols_vars {
-//                 clause.push(get_v_composition(var + 1, k));
-//             }
-
-//             clause.push(empty[var + 1]);
-//             solver.add_clause(clause);
-//         }
-//     }
-
-//     // Each new variable can only use previous variables and cannot use itself to create a new variable.
-//     for v in 0..rows_vars {
-//         for c in (coeffs_and_vars.len() + v)..cols_vars {
-//             solver.add_clause([-get_v_composition(v, c)]);
-//         }
-//     }
-
-//     // Empty vars at the end of the matrix
-//     for v in 0..rows_vars.saturating_sub(1) {
-//         solver.add_clause([row_nonempty[v], -row_nonempty[v + 1]]);
-//     }
-
-//     let mut subexpressions_var: Vec<Vec<i32>> = Vec::new();
-
-//     for v in 0..rows_vars {
-//         let mut sub_vars: Vec<i32> = Vec::new();
-
-//         for subexpr in 0..coeffs_and_vars.len() {
-//             let mut contains_terms = Vec::new();
-
-//             contains_terms.push(get_v_composition(v, subexpr));
-
-//             for prev_v in 0..v {
-//                 let uses_prev = get_v_composition(v, coeffs_and_vars.len() + prev_v);
-//                 let prev_contains = subexpressions_var[prev_v][subexpr];
-//                 let uses_subexpr_through_prev = sat_and!(vec![uses_prev, prev_contains]);
-
-//                 contains_terms.push(uses_subexpr_through_prev);
-//             }
-
-//             let contains_subexpr = sat_or!(contains_terms);
-
-//             sub_vars.push(contains_subexpr);
-//         }
-
-//         subexpressions_var.push(sub_vars);
-//     }
-
-//     for e in 0..rows_expr {
-//         for subexpr in 0..coeffs_and_vars.len() {
-//             let mut used_terms = Vec::new();
-
-//             for v in 0..rows_vars {
-//                 let used_by_expr = get_expr_uses(e, v);
-//                 let contains_subexpr = subexpressions_var[v][subexpr];
-
-//                 let used = sat_and!(vec![used_by_expr, contains_subexpr]);
-
-//                 used_terms.push(used);
-//             }
-
-//             let used = sat_or!(used_terms);
-
-//             if vars_per_expression[e][subexpr] {
-//                 solver.add_clause([used]);
-//             } else {
-//                 solver.add_clause([-used]);
-//             }
-//         }
-//     }
-
-//     // Each expression at the end just has 1 variable
-//     for e in 0..rows_expr {
-//         for c in 0..cols_expr {
-//             let used = get_expr_uses(e, c);
-
-//             for next in c + 1..cols_expr {
-//                 solver.add_clause([-used, -get_expr_uses(e, next)]);
-//             }
-//         }
-//     }
-
-//     // An expression just uses non-empty variables.
-//     for e in 0..rows_expr {
-//         for v in 0..rows_vars {
-//             let expr_uses_aux = get_expr_uses(e, v);
-//             solver.add_clause([-expr_uses_aux, row_nonempty[v]]);
-//         }
-//     }
-
-//     let _ = cluster_id;
-//     let _ = constraints_ids;
-
-//     // Incremental minimization of auxiliary variables.
-//     for k in 1..rows_vars + 1 {
-//         let mut assumptions = Vec::new();
-
-//         for v in 0..k {
-//             assumptions.push(row_nonempty[v]);
-//         }
-
-//         for v in k..rows_vars {
-//             assumptions.push(-row_nonempty[v]);
-//         }
-
-//         match solver.solve_with(assumptions) {
-//             Some(true) => {
-//                 println!("[Cadical] Cluster {} -> SAT with k = {}", cluster_id, k);
-
-//                 let is_selected = |variable: i32| solver.value(variable).unwrap_or(false);
-
-//                 let created_variables = (0..rows_vars)
-//                     .filter(|v| {
-//                         (0..cols_vars).any(|c| is_selected(vars_composition[*v * cols_vars + c]))
-//                     })
-//                     .count();
-
-//                 let mut model_aux_signals = vec![None; rows_vars];
-
-//                 for v in 0..rows_vars {
-//                     let selected_sources: Vec<usize> = (0..cols_vars)
-//                         .filter(|c| is_selected(vars_composition[v * cols_vars + *c]))
-//                         .collect();
-
-//                     if selected_sources.is_empty() {
-//                         continue;
-//                     }
-
-//                     assert_eq!(
-//                         selected_sources.len(),
-//                         2,
-//                         "An auxiliary variable must use exactly two sources"
-//                     );
-
-//                     let source = |column: usize, model_aux_signals: &[Option<usize>]| {
-//                         if column < coeffs_and_vars.len() {
-//                             (coeffs_and_vars[column].0, coeffs_and_vars[column].1.clone())
-//                         } else {
-//                             let previous_aux = column - coeffs_and_vars.len();
-
-//                             (model_aux_signals[previous_aux].unwrap(), BigInt::from(1))
-//                         }
-//                     };
-
-//                     let (signal_a, coeff_a) = source(selected_sources[0], &model_aux_signals);
-//                     let (signal_b, coeff_b) = source(selected_sources[1], &model_aux_signals);
-//                     let pair = (signal_a, signal_b, coeff_a, coeff_b);
-
-//                     let is_new_auxiliary = !aux_signals.contains_key(&pair);
-
-//                     let auxiliary = apply_pair_to_cluster(
-//                         storage,
-//                         cluster,
-//                         expression,
-//                         pair,
-//                         aux_signals,
-//                         next_aux,
-//                         non_linear_map,
-//                         field,
-//                     );
-
-//                     if is_new_auxiliary {
-//                         let definition_id = storage
-//                             .get_ids()
-//                             .last()
-//                             .copied()
-//                             .expect("new auxiliary must have a defining constraint");
-
-//                         auxiliary_constraint_ids.insert(auxiliary, definition_id);
-//                     }
-
-//                     model_aux_signals[v] = Some(auxiliary);
-//                 }
-
-//                 if created_variables > 0 {
-//                     println!("New constraints:");
-
-//                     let mut introduced = 0;
-
-//                     for v in 0..created_variables {
-//                         let mut terms = Vec::new();
-
-//                         for c in 0..cols_vars {
-//                             if !is_selected(vars_composition[v * cols_vars + c]) {
-//                                 continue;
-//                             }
-
-//                             if c < coeffs_and_vars.len() {
-//                                 let (signal, coefficient) = &coeffs_and_vars[c];
-//                                 terms.push(format!("{} * x{}", coefficient, signal));
-//                             } else {
-//                                 let previous_aux = c - coeffs_and_vars.len();
-//                                 terms.push(format!("x{}", model_aux_signals[previous_aux].unwrap()));
-//                             }
-//                         }
-
-//                         if !terms.is_empty() {
-//                             let auxiliary = model_aux_signals[v].unwrap();
-//                             println!("  x{} = {}", auxiliary, terms.join(" + "));
-//                             introduced += 1;
-//                         }
-//                     }
-
-//                     println!("Introduced variables ({}):", introduced);
-
-//                     for v in 0..created_variables {
-//                         println!("  x{}", model_aux_signals[v].unwrap());
-//                     }
-
-//                     println!("Transformed expressions:");
-
-//                     for e in 0..rows_expr {
-//                         let expression_id = cluster[e];
-//                         let mut terms = Vec::new();
-
-//                         if let Some(constant) = expression[expression_id].1.get(&0) {
-//                             if constant != &BigInt::from(0) {
-//                                 terms.push(constant.to_string());
-//                             }
-//                         }
-
-//                         for v in 0..rows_vars {
-//                             if is_selected(expr_use_vars[e * cols_expr + v]) {
-//                                 terms.push(format!("x{}", model_aux_signals[v].unwrap()));
-//                             }
-//                         }
-
-//                         println!("  expression {}: {}", expression_id, terms.join(" + "));
-//                     }
-//                 }
-
-//                 break;
-//             }
-
-//             Some(false) => {
-//                 println!("Variable optimization: UNSAT with k = {}", k);
-//             }
-
-//             None => {
-//                 println!("Variable optimization: UNKNOWN with k = {}", k);
-//                 break;
-//             }
-//         }
-//     }
-// }
+fn replace_pair_in_expression(
+    expression: &mut BTreeMap<usize, BigInt>,
+    pair: &(usize, usize, BigInt, BigInt),
+    auxiliary: usize,
+    field: &BigInt,
+) -> bool {
+    let (signal_a, signal_b, pair_coeff_a, pair_coeff_b) = pair;
+
+    let (coeff_a, coeff_b) = match (expression.get(signal_a), expression.get(signal_b)) {
+        (Some(coeff_a), Some(coeff_b)) => (coeff_a.clone(), coeff_b.clone()),
+        _ => return false,
+    };
+
+    let same_ratio = match (
+        modular_arithmetic::div(&coeff_b, &coeff_a, field),
+        modular_arithmetic::div(pair_coeff_b, pair_coeff_a, field),
+    ) {
+        (Ok(expression_ratio), Ok(pair_ratio)) => expression_ratio == pair_ratio,
+        _ => false,
+    };
+
+    if !same_ratio {
+        return false;
+    }
+
+    expression.remove(signal_a);
+    expression.remove(signal_b);
+    expression.insert(auxiliary, coeff_a);
+
+    true
+}
+
+fn greedy_variables_upper_bound(
+    expressions: &[(usize, BTreeMap<usize, BigInt>, usize)],
+    cluster: &[usize],
+    field: &BigInt,
+) -> usize {
+    let mut cluster_expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = cluster
+        .iter()
+        .map(|&expression_id| expressions[expression_id].clone())
+        .collect();
+
+    let expression_ids: Vec<usize> = (0..cluster_expressions.len()).collect();
+    let (mut pairs_by_expression, mut frequencies, mut pairs_by_frequency) =
+        count_variable_pairs(&expression_ids, &cluster_expressions, field);
+
+    // Identificador de las señales auxiliares simuladas: siempre mayor que cualquier señal del cluster
+    let mut next_signal = cluster_expressions
+        .iter()
+        .flat_map(|(_, expression, _)| expression.keys())
+        .max()
+        .copied()
+        .unwrap_or(0)
+        + 1;
+
+    let mut variables = 0;
+
+    while let Some((pair, _)) = select_most_frequent_pair(&pairs_by_frequency) {
+        let mut applied = false;
+
+        for expression_id in 0..cluster_expressions.len() {
+            if !replace_pair_in_expression(
+                &mut cluster_expressions[expression_id].1,
+                &pair,
+                next_signal,
+                field,
+            ) {
+                continue;
+            }
+
+            applied = true;
+
+            // Elimina las apariciones antiguas de los pares de la expresión y añade las nuevas
+            for old_pair in &pairs_by_expression[expression_id] {
+                remove_pair_frequency(old_pair, &mut frequencies, &mut pairs_by_frequency);
+            }
+
+            let new_pairs = get_expression_pairs(&cluster_expressions[expression_id].1, field);
+
+            for new_pair in &new_pairs {
+                add_pair_frequency(new_pair.clone(), &mut frequencies, &mut pairs_by_frequency);
+            }
+
+            pairs_by_expression[expression_id] = new_pairs;
+        }
+
+        if !applied {
+            break;
+        }
+
+        next_signal += 1;
+        variables += 1;
+    }
+
+    variables
+}
+
+fn variables_optimization_cadical(
+    storage: &mut ConstraintStorage,
+    expression: &[(usize, BTreeMap<usize, BigInt>, usize)],
+    cluster: &[usize],
+    aux_signals: &mut BTreeMap<(usize, usize, BigInt, BigInt), usize>,
+    next_aux: &mut usize,
+    non_linear_map: &mut SignalToConstraints,
+    field: &BigInt,
+    cluster_id: usize,
+    auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
+) {
+    let mut constraints_ids = Vec::new();
+    let mut coeffs_and_vars: Vec<usize> = Vec::new();
+
+    for &expression_id in cluster {
+        let constraint_id = expression[expression_id].0;
+
+        if !constraints_ids.contains(&constraint_id) {
+            constraints_ids.push(constraint_id);
+        }
+
+        for (var, coeff) in &expression[expression_id].1 {
+            if *var == 0 || coeff == &BigInt::from(0) {
+                continue;
+            }
+
+            if !coeffs_and_vars.contains(var) {
+                coeffs_and_vars.push(*var);
+            }
+        }
+    }
+
+    let mut vars_per_expression: Vec<Vec<bool>> = Vec::new();
+
+    for &expression_id in cluster {
+        let expression_coeffs = &expression[expression_id].1;
+        let mut v = Vec::new();
+
+        for var in &coeffs_and_vars {
+            let present = expression_coeffs.get(var).map_or(false, |coeff| coeff != &BigInt::from(0));
+            v.push(present);
+        }
+
+        vars_per_expression.push(v);
+    }
+
+    // let mut bound = cluster.len();
+
+    // for &expression_id in cluster {
+    //     bound += expression[expression_id].2;
+    // }
+
+    let bound = greedy_variables_upper_bound(expression, cluster, field);
+
+    let mut solver: CadicalSolver<Timeout> = CadicalSolver::default();
+
+    // SAT variable 1 == TRUE and -1 == FALSE
+    solver.add_clause([1]);
+    let mut next_sat_var: i32 = 2;
+
+    // Create a new SAT var
+    macro_rules! new_sat_var {
+        () => {{
+            let var = next_sat_var;
+            next_sat_var += 1;
+            var
+        }};
+    }
+
+    // Create a SAT var equivalent to the conjunction
+    macro_rules! sat_and {
+        ($lits:expr) => {{
+            let lits: Vec<i32> = $lits;
+            if lits.is_empty() {
+                1
+            } else if lits.len() == 1 {
+                lits[0]
+            } else {
+                let result = new_sat_var!();
+                for lit in &lits {
+                    solver.add_clause([-result, *lit]);
+                }
+                let mut clause = vec![result];
+
+                for lit in &lits {
+                    clause.push(-*lit);
+                }
+                solver.add_clause(clause);
+                result
+            }
+        }};
+    }
+
+    macro_rules! sat_or {
+        ($lits:expr) => {{
+            let lits: Vec<i32> = $lits;
+
+            if lits.is_empty() {
+                -1
+            } else if lits.len() == 1 {
+                lits[0]
+            } else {
+                let result = new_sat_var!();
+
+                for lit in &lits {
+                    solver.add_clause([-*lit, result]);
+                }
+
+                let mut clause = vec![-result];
+
+                for lit in &lits {
+                    clause.push(*lit);
+                }
+
+                solver.add_clause(clause);
+
+                result
+            }
+        }};
+    }
+
+    macro_rules! sat_xor {
+        ($a:expr, $b:expr) => {{
+            let a = $a;
+            let b = $b;
+
+            let result = new_sat_var!();
+
+            solver.add_clause([a, b, -result]);
+            solver.add_clause([-a, -b, -result]);
+            solver.add_clause([a, -b, result]);
+            solver.add_clause([-a, b, result]);
+
+            result
+        }};
+    }
+
+    let rows_expr = cluster.len();
+    let cols_expr = bound;
+    let mut expr_use_vars = Vec::new();
+
+    for e in 0..rows_expr {
+        for c in 0..cols_expr {
+            let var = new_sat_var!();
+            expr_use_vars.push(var);
+        }
+    }
+
+    let get_expr_uses = |r: usize, c: usize| expr_use_vars[r * cols_expr + c];
+
+    let rows_vars = bound;
+    let cols_vars = coeffs_and_vars.len() + bound;
+
+    let mut vars_composition = Vec::new();
+
+    for v in 0..rows_vars {
+        for c in 0..cols_vars {
+            let var = new_sat_var!();
+            vars_composition.push(var);
+        }
+    }
+
+    let get_v_composition = |r: usize, c: usize| vars_composition[r * cols_vars + c];
+
+    // non_empty
+    let mut row_nonempty = Vec::new();
+
+    for v in 0..rows_vars {
+        let mut lits = Vec::new();
+
+        for c in 0..cols_vars {
+            lits.push(get_v_composition(v, c));
+        }
+
+        row_nonempty.push(sat_or!(lits));
+    }
+
+    // Empty or formed with exactly 2 variables
+    for v in 0..rows_vars {
+        // At most 2 variables
+        for c in 0..cols_vars {
+            let c_used = get_v_composition(v, c);
+
+            for c_next in c + 1..cols_vars {
+                let c_next_used = get_v_composition(v, c_next);
+                for c_not in c_next + 1..cols_vars {
+                    let c_not_used = get_v_composition(v, c_not);
+                    solver.add_clause([-c_used, -c_next_used, -c_not_used]);
+                }
+            }
+        }
+
+        // At least 2
+        for c in 0..cols_vars {
+            let current = get_v_composition(v, c);
+            let mut another_used = Vec::new();
+
+            for other_c in 0..cols_vars {
+                if other_c != c {
+                    another_used.push(get_v_composition(v, other_c));
+                }
+            }
+
+            let another_used = sat_or!(another_used);
+            solver.add_clause([-row_nonempty[v], -current, another_used]);
+        }
+
+        // If non empty, it is used by someone
+        let mut used_by_another_var = Vec::new();
+
+        for next_var in (v + 1)..rows_vars {
+            let uses_v = get_v_composition(next_var, coeffs_and_vars.len() + v);
+
+            used_by_another_var.push(uses_v);
+        }
+
+        let mut used_by_final_expr = Vec::new();
+
+        for e in 0..rows_expr {
+            let uses_v = get_expr_uses(e, v);
+            used_by_final_expr.push(uses_v);
+        }
+
+        let mut used_by_someone = used_by_another_var;
+        used_by_someone.extend(used_by_final_expr);
+
+        let used_by_someone = sat_or!(used_by_someone);
+
+        solver.add_clause([-row_nonempty[v], used_by_someone]);
+
+        // Cannot exist 2 variables with the same composition
+        for next in (v + 1)..rows_vars {
+            let mut different = Vec::new();
+
+            for c in 0..cols_vars {
+                let comp_v = get_v_composition(v, c);
+                let comp_next = get_v_composition(next, c);
+
+                different.push(sat_xor!(comp_v, comp_next));
+            }
+
+            let different = sat_or!(different);
+            solver.add_clause([-row_nonempty[v], different]);
+        }
+
+        // First appear the variables that only use factors.
+        let mut uses_another_var = Vec::new();
+
+        for c in coeffs_and_vars.len()..v {
+            let comp_v = get_v_composition(v, c);
+            uses_another_var.push(comp_v);
+        }
+
+        let uses_another_var = sat_or!(uses_another_var);
+
+        for next in (v + 1)..rows_vars {
+            let mut next_var_uses_another_var = Vec::new();
+            let mut next_is_empty = Vec::new();
+
+            for c in coeffs_and_vars.len()..next {
+                let comp_next = get_v_composition(next, c);
+                next_var_uses_another_var.push(comp_next);
+                next_is_empty.push(-comp_next);
+            }
+
+            let next_var_uses_another_var = sat_or!(next_var_uses_another_var);
+            let next_is_empty = sat_and!(next_is_empty);
+
+            solver.add_clause([-uses_another_var, next_is_empty, next_var_uses_another_var]);
+        }
+
+        // Two terms with the same variables cannot be used in the same variable.
+        // for first in 0..coeffs_and_vars.len() {
+        //     for second in (first + 1)..coeffs_and_vars.len() {
+        //         if coeffs_and_vars[first].0 == coeffs_and_vars[second].0 {
+        //             solver
+        //                 .add_clause([-get_v_composition(v, first), -get_v_composition(v, second)]);
+        //         }
+        //     }
+        // }
+    }
+
+    // Empty vars
+    let mut empty = Vec::new();
+
+    for v in 0..rows_vars {
+        empty.push(-row_nonempty[v]);
+    }
+
+    // Ordered by maximum column
+    for var in 0..rows_vars.saturating_sub(1) {
+        for c in 0..cols_vars {
+            let mut clause = Vec::new();
+            clause.push(-get_v_composition(var, c));
+
+            for k in c..cols_vars {
+                clause.push(get_v_composition(var + 1, k));
+            }
+
+            clause.push(empty[var + 1]);
+            solver.add_clause(clause);
+        }
+    }
+
+    // Each new variable can only use previous variables and cannot use itself to create a new variable.
+    for v in 0..rows_vars {
+        for c in (coeffs_and_vars.len() + v)..cols_vars {
+            solver.add_clause([-get_v_composition(v, c)]);
+        }
+    }
+
+    // Empty vars at the end of the matrix
+    for v in 0..rows_vars.saturating_sub(1) {
+        solver.add_clause([row_nonempty[v], -row_nonempty[v + 1]]);
+    }
+
+    let mut subexpressions_var: Vec<Vec<i32>> = Vec::new();
+
+    for v in 0..rows_vars {
+        let mut sub_vars: Vec<i32> = Vec::new();
+
+        for subexpr in 0..coeffs_and_vars.len() {
+            let mut contains_terms = Vec::new();
+
+            contains_terms.push(get_v_composition(v, subexpr));
+
+            for prev_v in 0..v {
+                let uses_prev = get_v_composition(v, coeffs_and_vars.len() + prev_v);
+                let prev_contains = subexpressions_var[prev_v][subexpr];
+                let uses_subexpr_through_prev = sat_and!(vec![uses_prev, prev_contains]);
+
+                contains_terms.push(uses_subexpr_through_prev);
+            }
+
+            let contains_subexpr = sat_or!(contains_terms);
+
+            sub_vars.push(contains_subexpr);
+        }
+
+        subexpressions_var.push(sub_vars);
+    }
+
+    // A variable can only represent expressions whose coefficients are proportional over all the signals it contains.
+    for c1 in 0..coeffs_and_vars.len() {
+        let sig1 = coeffs_and_vars[c1];
+        for c2 in (c1 + 1)..coeffs_and_vars.len() {
+            let sig2 = coeffs_and_vars[c2];
+
+            for e1 in 0..rows_expr {
+                if !vars_per_expression[e1][c1] || !vars_per_expression[e1][c2] {
+                    continue;
+                }
+                let expr1 = &expression[cluster[e1]].1;
+                let ratio1 = match modular_arithmetic::div(&expr1[&sig2], &expr1[&sig1], field) {
+                    Ok(r) => r,
+                    Err(_) => continue,
+                };
+
+                for e2 in (e1 + 1)..rows_expr {
+                    if !vars_per_expression[e2][c1] || !vars_per_expression[e2][c2] {
+                        continue;
+                    }
+                    let expr2 = &expression[cluster[e2]].1;
+                    let ratio2 = match modular_arithmetic::div(&expr2[&sig2], &expr2[&sig1], field) {
+                        Ok(r) => r,
+                        Err(_) => continue,
+                    };
+
+                    if ratio1 != ratio2 {
+                        for v in 0..rows_vars {
+                            // v se usa en e1 si expr_uses(e1, v) o alguna v_top usada por e1 contiene ambos
+                            solver.add_clause([
+                                -get_expr_uses(e1, v),
+                                -get_expr_uses(e2, v),
+                                -subexpressions_var[v][c1],
+                                -subexpressions_var[v][c2],
+                            ]);
+                            // solver.add_clause([
+                            //     -get_expr_uses(e2, v),
+                            //     -subexpressions_var[v][c1],
+                            //     -subexpressions_var[v][c2],
+                            // ]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for e in 0..rows_expr {
+        for subexpr in 0..coeffs_and_vars.len() {
+            let mut used_terms = Vec::new();
+
+            for v in 0..rows_vars {
+                let used_by_expr = get_expr_uses(e, v);
+                let contains_subexpr = subexpressions_var[v][subexpr];
+
+                let used = sat_and!(vec![used_by_expr, contains_subexpr]);
+
+                used_terms.push(used);
+            }
+
+            let used = sat_or!(used_terms);
+
+            if vars_per_expression[e][subexpr] {
+                solver.add_clause([used]);
+            } else {
+                solver.add_clause([-used]);
+            }
+        }
+    }
+
+    for v in 0..rows_vars {
+        ///////////////////////
+        for base_source in 0..coeffs_and_vars.len() {
+            for previous_aux in 0..v {
+                solver.add_clause([
+                    -get_v_composition(v, base_source),
+                    -get_v_composition(v, coeffs_and_vars.len() + previous_aux),
+                    -subexpressions_var[previous_aux][base_source],
+                ]);
+            }
+        }
+
+        for prev1 in 0..v {
+            for prev2 in (prev1 + 1)..v {
+                for subexpr in 0..coeffs_and_vars.len() {
+                    solver.add_clause([
+                        -get_v_composition(v, coeffs_and_vars.len() + prev1),
+                        -get_v_composition(v, coeffs_and_vars.len() + prev2),
+                        -subexpressions_var[prev1][subexpr],
+                        -subexpressions_var[prev2][subexpr],
+                    ]);
+                }
+            }
+        }
+    }
+
+    // Each expression at the end just has 1 variable
+    for e in 0..rows_expr {
+        for c in 0..cols_expr {
+            let used = get_expr_uses(e, c);
+
+            for next in c + 1..cols_expr {
+                solver.add_clause([-used, -get_expr_uses(e, next)]);
+            }
+        }
+    }
+
+    // An expression just uses non-empty variables.
+    for e in 0..rows_expr {
+        for v in 0..rows_vars {
+            let expr_uses_aux = get_expr_uses(e, v);
+            solver.add_clause([-expr_uses_aux, row_nonempty[v]]);
+        }
+    }
+
+    let _ = cluster_id;
+    let _ = constraints_ids;
+
+    // Incremental minimization of auxiliary variables.
+    for k in 1..rows_vars + 1 {
+        let mut assumptions = Vec::new();
+        for v in 0..k {
+            assumptions.push(row_nonempty[v]);
+        }
+        for v in k..rows_vars {
+            assumptions.push(-row_nonempty[v]);
+        }
+
+        match solver.solve_with(assumptions) {
+            Some(true) => {
+                println!("[Cadical] Cluster {} -> SAT with k = {}", cluster_id, k);
+
+                let is_selected = |variable: i32| solver.value(variable).unwrap_or(false);
+
+                let created_variables = (0..rows_vars)
+                    .filter(|v| {
+                        (0..cols_vars).any(|c| is_selected(vars_composition[*v * cols_vars + c]))
+                    })
+                    .count();
+
+                let mut model_aux_signals = vec![None; rows_vars];
+
+                for v in 0..rows_vars {
+                    let selected_sources: Vec<usize> = (0..cols_vars)
+                        .filter(|c| is_selected(vars_composition[v * cols_vars + *c]))
+                        .collect();
+
+                    if selected_sources.is_empty() {
+                        continue;
+                    }
+
+                    assert_eq!(
+                        selected_sources.len(),
+                        2,
+                        "An auxiliary variable must use exactly two sources"
+                    );
+
+                    // Busca una expresión que utilice (directa o indirectamente) la variable v
+                    // para extraer los coeficientes reales de sus señales base y normalizar la proporción
+                    let mut target_expr_idx = None;
+                    for e in 0..rows_expr {
+                        // Comprobamos si la variable raíz usada por `e` alcanza a `v`
+                        let mut reaches_v = is_selected(get_expr_uses(e, v));
+                        if !reaches_v {
+                            // Recorremos hacia arriba desde v hasta la raíz de e
+                            let mut curr = v;
+                            while curr < rows_vars {
+                                if is_selected(get_expr_uses(e, curr)) {
+                                    reaches_v = true;
+                                    break;
+                                }
+                                let mut parent = None;
+                                for next_v in (curr + 1)..rows_vars {
+                                    if is_selected(get_v_composition(
+                                        next_v,
+                                        coeffs_and_vars.len() + curr,
+                                    )) {
+                                        parent = Some(next_v);
+                                        break;
+                                    }
+                                }
+                                match parent {
+                                    Some(p) => curr = p,
+                                    None => break,
+                                }
+                            }
+                        }
+                        if reaches_v {
+                            target_expr_idx = Some(e);
+                            break;
+                        }
+                    }
+
+                    let expr_coeffs = &expression[cluster[target_expr_idx.unwrap()]].1;
+
+                    // Obtiene (señal, coeficiente_efectivo_en_expresión) de una columna
+                    let source = |column: usize, model_aux_signals: &[Option<usize>]| {
+                        if column < coeffs_and_vars.len() {
+                            let sig = coeffs_and_vars[column];
+                            (sig, expr_coeffs[&sig].clone())
+                        } else {
+                            let previous_aux = column - coeffs_and_vars.len();
+                            // El coeficiente efectivo del auxiliar previo es el coeficiente
+                            // de su primera señal base en `expr_coeffs` (ya que su propio coeff_a se normalizó a 1)
+                            let mut first_base_col = previous_aux;
+                            loop {
+                                let first_child = (0..cols_vars)
+                                    .find(|&c| {
+                                        is_selected(vars_composition[first_base_col * cols_vars + c])
+                                    })
+                                    .unwrap();
+                                if first_child < coeffs_and_vars.len() {
+                                    let sig = coeffs_and_vars[first_child];
+                                    break (
+                                        model_aux_signals[previous_aux].unwrap(),
+                                        expr_coeffs[&sig].clone(),
+                                    );
+                                } else {
+                                    first_base_col = first_child - coeffs_and_vars.len();
+                                }
+                            }
+                        }
+                    };
+
+                    let (signal_a, raw_coeff_a) = source(selected_sources[0], &model_aux_signals);
+                    let (signal_b, raw_coeff_b) = source(selected_sources[1], &model_aux_signals);
+
+                    // Normalizamos como en el greedy: aux = 1 * signal_a + (raw_coeff_b / raw_coeff_a) * signal_b
+                    let ratio = modular_arithmetic::div(&raw_coeff_b, &raw_coeff_a, field).unwrap_or_else(|_| panic!("Division in field must succeed for non-zero coefficient"));
+                    let pair = (signal_a, signal_b, BigInt::from(1), ratio);
+
+                    let is_new_auxiliary = !aux_signals.contains_key(&pair);
+
+                    let (auxiliary, modified_constraint_ids) = apply_pair_to_cluster(
+                        storage,
+                        cluster,
+                        expression,
+                        pair,
+                        aux_signals,
+                        next_aux,
+                        non_linear_map,
+                        field,
+                    );
+
+                    if modified_constraint_ids.is_empty() {
+                        panic!(
+                            "CaDiCaL selected an auxiliary for cluster {} that cannot be materialized",
+                            cluster_id
+                        );
+                    }
+
+                    if is_new_auxiliary {
+                        let definition_id = storage
+                            .get_ids()
+                            .last()
+                            .copied()
+                            .expect("new auxiliary must have a defining constraint");
+
+                        auxiliary_constraint_ids.insert(auxiliary, definition_id);
+                    }
+
+                    model_aux_signals[v] = Some(auxiliary);
+                }
+
+                if created_variables > 0 {
+                    println!("New constraints:");
+
+                    let mut introduced = 0;
+
+                    for v in 0..created_variables {
+                        let mut terms = Vec::new();
+
+                        for c in 0..cols_vars {
+                            if !is_selected(vars_composition[v * cols_vars + c]) {
+                                continue;
+                            }
+
+                            if c < coeffs_and_vars.len() {
+                                let signal = &coeffs_and_vars[c];
+                                terms.push(format!("x{}", signal));
+                            } else {
+                                let previous_aux = c - coeffs_and_vars.len();
+                                terms.push(format!("x{}", model_aux_signals[previous_aux].unwrap()));
+                            }
+                        }
+
+                        if !terms.is_empty() {
+                            let auxiliary = model_aux_signals[v].unwrap();
+                            println!("  x{} = {}", auxiliary, terms.join(" + "));
+                            introduced += 1;
+                        }
+                    }
+
+                    println!("Introduced variables ({}):", introduced);
+
+                    for v in 0..created_variables {
+                        println!("  x{}", model_aux_signals[v].unwrap());
+                    }
+
+                    println!("Transformed expressions:");
+
+                    for e in 0..rows_expr {
+                        let expression_id = cluster[e];
+                        let mut terms = Vec::new();
+
+                        if let Some(constant) = expression[expression_id].1.get(&0) {
+                            if constant != &BigInt::from(0) {
+                                terms.push(constant.to_string());
+                            }
+                        }
+
+                        for v in 0..rows_vars {
+                            if is_selected(expr_use_vars[e * cols_expr + v]) {
+                                terms.push(format!("x{}", model_aux_signals[v].unwrap()));
+                            }
+                        }
+
+                        println!("  expression {}: {}", expression_id, terms.join(" + "));
+                    }
+                }
+
+                break;
+            }
+
+            Some(false) => {
+                println!("Variable optimization: UNSAT with k = {}", k);
+            }
+
+            None => {
+                println!("Variable optimization: UNKNOWN with k = {}", k);
+                break;
+            }
+        }
+    }
+
+    // let _ = cluster_id;
+    // let _ = constraints_ids;
+
+    // // Incremental minimization of auxiliary variables.
+    // for k in 1..rows_vars + 1 {
+    //     let mut assumptions = Vec::new();
+
+    //     for v in 0..k {
+    //         assumptions.push(row_nonempty[v]);
+    //     }
+
+    //     for v in k..rows_vars {
+    //         assumptions.push(-row_nonempty[v]);
+    //     }
+
+    //     match solver.solve_with(assumptions) {
+    //         Some(true) => {
+    //             println!("[Cadical] Cluster {} -> SAT with k = {}", cluster_id, k);
+
+    //             let is_selected = |variable: i32| solver.value(variable).unwrap_or(false);
+
+    //             let created_variables = (0..rows_vars)
+    //                 .filter(|v| {
+    //                     (0..cols_vars).any(|c| is_selected(vars_composition[*v * cols_vars + c]))
+    //                 })
+    //                 .count();
+
+    //             let mut model_aux_signals = vec![None; rows_vars];
+
+    //             for v in 0..rows_vars {
+    //                 let selected_sources: Vec<usize> = (0..cols_vars)
+    //                     .filter(|c| is_selected(vars_composition[v * cols_vars + *c]))
+    //                     .collect();
+
+    //                 if selected_sources.is_empty() {
+    //                     continue;
+    //                 }
+
+    //                 assert_eq!(
+    //                     selected_sources.len(),
+    //                     2,
+    //                     "An auxiliary variable must use exactly two sources"
+    //                 );
+
+    //                 let source = |column: usize, model_aux_signals: &[Option<usize>]| {
+    //                     if column < coeffs_and_vars.len() {
+    //                         (coeffs_and_vars[column].0, coeffs_and_vars[column].1.clone())
+    //                     } else {
+    //                         let previous_aux = column - coeffs_and_vars.len();
+
+    //                         (model_aux_signals[previous_aux].unwrap(), BigInt::from(1))
+    //                     }
+    //                 };
+
+    //                 let (signal_a, coeff_a) = source(selected_sources[0], &model_aux_signals);
+    //                 let (signal_b, coeff_b) = source(selected_sources[1], &model_aux_signals);
+    //                 let pair = (signal_a, signal_b, coeff_a, coeff_b);
+
+    //                 let is_new_auxiliary = !aux_signals.contains_key(&pair);
+
+    //                 let auxiliary = apply_pair_to_cluster(
+    //                     storage,
+    //                     cluster,
+    //                     expression,
+    //                     pair,
+    //                     aux_signals,
+    //                     next_aux,
+    //                     non_linear_map,
+    //                     field,
+    //                 );
+
+    //                 if is_new_auxiliary {
+    //                     let definition_id = storage
+    //                         .get_ids()
+    //                         .last()
+    //                         .copied()
+    //                         .expect("new auxiliary must have a defining constraint");
+
+    //                     auxiliary_constraint_ids.insert(auxiliary, definition_id);
+    //                 }
+
+    //                 model_aux_signals[v] = Some(auxiliary);
+    //             }
+
+    //             if created_variables > 0 {
+    //                 println!("New constraints:");
+
+    //                 let mut introduced = 0;
+
+    //                 for v in 0..created_variables {
+    //                     let mut terms = Vec::new();
+
+    //                     for c in 0..cols_vars {
+    //                         if !is_selected(vars_composition[v * cols_vars + c]) {
+    //                             continue;
+    //                         }
+
+    //                         if c < coeffs_and_vars.len() {
+    //                             let (signal, coefficient) = &coeffs_and_vars[c];
+    //                             terms.push(format!("{} * x{}", coefficient, signal));
+    //                         } else {
+    //                             let previous_aux = c - coeffs_and_vars.len();
+    //                             terms.push(format!("x{}", model_aux_signals[previous_aux].unwrap()));
+    //                         }
+    //                     }
+
+    //                     if !terms.is_empty() {
+    //                         let auxiliary = model_aux_signals[v].unwrap();
+    //                         println!("  x{} = {}", auxiliary, terms.join(" + "));
+    //                         introduced += 1;
+    //                     }
+    //                 }
+
+    //                 println!("Introduced variables ({}):", introduced);
+
+    //                 for v in 0..created_variables {
+    //                     println!("  x{}", model_aux_signals[v].unwrap());
+    //                 }
+
+    //                 println!("Transformed expressions:");
+
+    //                 for e in 0..rows_expr {
+    //                     let expression_id = cluster[e];
+    //                     let mut terms = Vec::new();
+
+    //                     if let Some(constant) = expression[expression_id].1.get(&0) {
+    //                         if constant != &BigInt::from(0) {
+    //                             terms.push(constant.to_string());
+    //                         }
+    //                     }
+
+    //                     for v in 0..rows_vars {
+    //                         if is_selected(expr_use_vars[e * cols_expr + v]) {
+    //                             terms.push(format!("x{}", model_aux_signals[v].unwrap()));
+    //                         }
+    //                     }
+
+    //                     println!("  expression {}: {}", expression_id, terms.join(" + "));
+    //                 }
+    //             }
+
+    //             break;
+    //         }
+
+    //         Some(false) => {
+    //             println!("Variable optimization: UNSAT with k = {}", k);
+    //         }
+
+    //         None => {
+    //             println!("Variable optimization: UNKNOWN with k = {}", k);
+    //             break;
+    //         }
+    //     }
+    // }
+}
 
 fn export_expr_clusters_json(
     path: &str,
@@ -3347,6 +3737,7 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
         if smp.apply_eager_plonk {
             let mut expressions_to_fix: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = Vec::new();
 
+            println!("Number of original constraints: {}", constraint_storage.get_ids().len());
             for i in constraint_storage.get_ids() {
                 let constraint = constraint_storage.read_constraint(i).unwrap();
 
@@ -3484,6 +3875,58 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                     }
                 }
             }
+        }
+        else if smp.apply_sat_plonk {
+            let mut expressions_to_fix: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = Vec::new();
+            for i in constraint_storage.get_ids() {
+                let constraint = constraint_storage.read_constraint(i).unwrap();
+                if !constraint.is_plonk() {
+                    let (expressions, _) = constraint.vars_to_solve_plonk_with_total();
+                    for (expr, num_vars) in expressions {
+                        let expr_btree: BTreeMap<usize, BigInt> = expr.iter()
+                            .map(|(signal, coeff)| (*signal, coeff.clone()))
+                            .collect();
+
+                        expressions_to_fix.push((i, expr_btree, num_vars));
+                    }
+                }
+            }
+
+            let original_constraint_ids: BTreeSet<usize> =
+                expressions_to_fix.iter().map(|(constraint_id, _, _)| *constraint_id).collect();
+            let original_constraints: BTreeMap<usize, C> = original_constraint_ids
+                .into_iter()
+                .map(|constraint_id| {
+                    let constraint = constraint_storage
+                        .read_constraint(constraint_id)
+                        .expect("SAT input constraint must exist");
+                    (constraint_id, constraint)
+                })
+                .collect();
+
+            let start = Instant::now();
+            println!("build_expr_clusters starts");
+            let clusters = build_expr_clusters(&expressions_to_fix, &field);
+            println!("build_expr_clusters took: {:?}", start.elapsed());
+
+            let mut auxiliary_constraint_ids : BTreeMap<usize, usize> = BTreeMap::new();
+            let mut i = 0;
+            for cluster in &clusters {
+                // variables_optimization(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field);
+                // variables_optimization_unsat_core(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field, i, &mut auxiliary_constraint_ids);
+                // variables_optimization_bitwuzla(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field, i, &mut auxiliary_constraint_ids);
+                variables_optimization_cadical(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field, i, &mut auxiliary_constraint_ids);
+                i += 1;
+            }
+
+            restore_plonk_constraints(
+                &mut constraint_storage,
+                &auxiliary_signals,
+                &auxiliary_constraint_ids,
+                &mut non_linear_map,
+                &mut deleted,
+                &field,
+            );
         }
 
         // println!("\n========================================");
