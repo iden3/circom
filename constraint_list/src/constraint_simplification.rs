@@ -2592,234 +2592,409 @@ fn variables_optimization_cadical(
     let _ = cluster_id;
     let _ = constraints_ids;
 
-    // Incremental minimization of auxiliary variables.
-    for k in 1..rows_vars + 1 {
+    // Variables del modelo que necesitaremos para reconstruirlo y mostrarlo.
+    let mut model_variables = Vec::new();
+
+    model_variables.extend(vars_composition.iter().copied());
+    model_variables.extend(expr_use_vars.iter().copied());
+    model_variables.extend(row_nonempty.iter().copied());
+
+    for e in 0..rows_expr {
+        for v in 0..rows_vars {
+            model_variables.push(get_expr_uses(e, v));
+        }
+    }
+
+    for v in 0..rows_vars {
+        for curr in 0..rows_vars {
+            if curr < v {
+                model_variables.push(get_v_composition(v, coeffs_and_vars.len() + curr));
+            }
+        }
+    }
+
+    // Eliminates duplicate info
+    model_variables.sort_unstable();
+    model_variables.dedup();
+
+    // Binary search
+    let mut low = 1usize;
+    let mut high = rows_vars;
+
+    let mut best_k = None;
+    let mut best_model: Option<std::collections::HashMap<i32, bool>> = None;
+
+    // for k in (1..=rows_vars).rev() {
+    while low <= high {
+        let k = low + (high - low) / 2;
         let mut assumptions = Vec::new();
+
         for v in 0..k {
             assumptions.push(row_nonempty[v]);
         }
+
         for v in k..rows_vars {
             assumptions.push(-row_nonempty[v]);
         }
+
+        println!("[Cadical] Testing cluster {} with k = {}", cluster_id, k);
 
         match solver.solve_with(assumptions) {
             Some(true) => {
                 println!("[Cadical] Cluster {} -> SAT with k = {}", cluster_id, k);
 
-                let is_selected = |variable: i32| solver.value(variable).unwrap_or(false);
-
-                let created_variables = (0..rows_vars)
-                    .filter(|v| {
-                        (0..cols_vars).any(|c| is_selected(vars_composition[*v * cols_vars + c]))
+                // Guardamos el modelo completo que necesitamos para reconstruir.
+                let model: std::collections::HashMap<i32, bool> = model_variables
+                    .iter()
+                    .map(|&variable| {
+                        (variable, solver.value(variable).unwrap_or(false))
                     })
-                    .count();
+                    .collect();
 
-                let mut model_aux_signals = vec![None; rows_vars];
+                best_k = Some(k);
+                best_model = Some(model);
 
-                for v in 0..rows_vars {
-                    let selected_sources: Vec<usize> = (0..cols_vars)
-                        .filter(|c| is_selected(vars_composition[v * cols_vars + *c]))
-                        .collect();
-
-                    if selected_sources.is_empty() {
-                        continue;
-                    }
-
-                    assert_eq!(
-                        selected_sources.len(),
-                        2,
-                        "An auxiliary variable must use exactly two sources"
-                    );
-
-                    // Busca una expresión que utilice (directa o indirectamente) la variable v
-                    // para extraer los coeficientes reales de sus señales base y normalizar la proporción
-                    let mut target_expr_idx = None;
-                    for e in 0..rows_expr {
-                        // Comprobamos si la variable raíz usada por `e` alcanza a `v`
-                        let mut reaches_v = is_selected(get_expr_uses(e, v));
-                        if !reaches_v {
-                            // Recorremos hacia arriba desde v hasta la raíz de e
-                            let mut curr = v;
-                            while curr < rows_vars {
-                                if is_selected(get_expr_uses(e, curr)) {
-                                    reaches_v = true;
-                                    break;
-                                }
-                                let mut parent = None;
-                                for next_v in (curr + 1)..rows_vars {
-                                    if is_selected(get_v_composition(
-                                        next_v,
-                                        coeffs_and_vars.len() + curr,
-                                    )) {
-                                        parent = Some(next_v);
-                                        break;
-                                    }
-                                }
-                                match parent {
-                                    Some(p) => curr = p,
-                                    None => break,
-                                }
-                            }
-                        }
-                        if reaches_v {
-                            target_expr_idx = Some(e);
-                            break;
-                        }
-                    }
-
-                    let expr_coeffs = &expression[cluster[target_expr_idx.unwrap()]].1;
-
-                    // Obtiene (señal, coeficiente_efectivo_en_expresión) de una columna
-                    let source = |column: usize, model_aux_signals: &[Option<usize>]| {
-                        if column < coeffs_and_vars.len() {
-                            let sig = coeffs_and_vars[column];
-                            (sig, expr_coeffs[&sig].clone())
-                        } else {
-                            let previous_aux = column - coeffs_and_vars.len();
-                            // El coeficiente efectivo del auxiliar previo es el coeficiente
-                            // de su primera señal base en `expr_coeffs` (ya que su propio coeff_a se normalizó a 1)
-                            let mut first_base_col = previous_aux;
-                            loop {
-                                let first_child = (0..cols_vars)
-                                    .find(|&c| {
-                                        is_selected(vars_composition[first_base_col * cols_vars + c])
-                                    })
-                                    .unwrap();
-                                if first_child < coeffs_and_vars.len() {
-                                    let sig = coeffs_and_vars[first_child];
-                                    break (
-                                        model_aux_signals[previous_aux].unwrap(),
-                                        expr_coeffs[&sig].clone(),
-                                    );
-                                } else {
-                                    first_base_col = first_child - coeffs_and_vars.len();
-                                }
-                            }
-                        }
-                    };
-
-                    let (signal_a, raw_coeff_a) = source(selected_sources[0], &model_aux_signals);
-                    let (signal_b, raw_coeff_b) = source(selected_sources[1], &model_aux_signals);
-
-                    // Normalizamos como en el greedy: aux = 1 * signal_a + (raw_coeff_b / raw_coeff_a) * signal_b
-                    let ratio = modular_arithmetic::div(&raw_coeff_b, &raw_coeff_a, field).unwrap_or_else(|_| panic!("Division in field must succeed for non-zero coefficient"));
-                    let pair = (signal_a, signal_b, BigInt::from(1), ratio);
-
-                    let is_new_auxiliary = !aux_signals.contains_key(&pair);
-
-                    let (auxiliary, modified_constraint_ids) = apply_pair_to_cluster(
-                        storage,
-                        cluster,
-                        expression,
-                        pair,
-                        aux_signals,
-                        next_aux,
-                        non_linear_map,
-                        field,
-                    );
-
-                    if modified_constraint_ids.is_empty() {
-                        panic!(
-                            "CaDiCaL selected an auxiliary for cluster {} that cannot be materialized",
-                            cluster_id
-                        );
-                    }
-
-                    if is_new_auxiliary {
-                        let definition_id = storage
-                            .get_ids()
-                            .last()
-                            .copied()
-                            .expect("new auxiliary must have a defining constraint");
-
-                        auxiliary_constraint_ids.insert(auxiliary, definition_id);
-                    }
-
-                    model_aux_signals[v] = Some(auxiliary);
-                }
-
-                if created_variables > 0 {
-                    println!("New constraints:");
-
-                    let mut introduced = 0;
-
-                    for v in 0..created_variables {
-                        let mut terms = Vec::new();
-
-                        for c in 0..cols_vars {
-                            if !is_selected(vars_composition[v * cols_vars + c]) {
-                                continue;
-                            }
-
-                            if c < coeffs_and_vars.len() {
-                                let signal = &coeffs_and_vars[c];
-                                terms.push(format!("x{}", signal));
-                            } else {
-                                let previous_aux = c - coeffs_and_vars.len();
-                                terms.push(format!("x{}", model_aux_signals[previous_aux].unwrap()));
-                            }
-                        }
-
-                        if !terms.is_empty() {
-                            let auxiliary = model_aux_signals[v].unwrap();
-                            println!("  x{} = {}", auxiliary, terms.join(" + "));
-                            introduced += 1;
-                        }
-                    }
-
-                    println!("Introduced variables ({}):", introduced);
-
-                    for v in 0..created_variables {
-                        println!("  x{}", model_aux_signals[v].unwrap());
-                    }
-
-                    println!("Transformed expressions:");
-
-                    for e in 0..rows_expr {
-                        let expression_id = cluster[e];
-                        let mut terms = Vec::new();
-
-                        if let Some(constant) = expression[expression_id].1.get(&0) {
-                            if constant != &BigInt::from(0) {
-                                terms.push(constant.to_string());
-                            }
-                        }
-
-                        for v in 0..rows_vars {
-                            if is_selected(expr_use_vars[e * cols_expr + v]) {
-                                terms.push(format!("x{}", model_aux_signals[v].unwrap()));
-                            }
-                        }
-
-                        println!("  expression {}: {}", expression_id, terms.join(" + "));
-                    }
-                }
-
-                break;
+                high = k - 1;
             }
 
             Some(false) => {
-                println!("Variable optimization: UNSAT with k = {}", k);
+                println!("[Cadical] Cluster {} -> UNSAT with k = {}", cluster_id, k);
+
+                // Como la búsqueda es decreciente, si ya tenemos un SAT,
+                // este UNSAT demuestra que el último SAT encontrado es el mejor.
+                if best_model.is_some() {
+                    break;
+                }
+
+                low = k + 1;
             }
 
             None => {
-                println!("Variable optimization: UNKNOWN with k = {}", k);
+                println!("[Cadical] Cluster {} -> UNKNOWN with k = {}", cluster_id, k);
                 break;
             }
         }
     }
 
-    // let _ = cluster_id;
-    // let _ = constraints_ids;
+    // Si encontramos algún modelo SAT, reconstruimos utilizando el modelo guardado.
+    if let (Some(k), Some(model)) = (best_k, best_model) {
+        println!(
+            "[Cadical] Cluster {} -> Best SAT found with k = {}",
+            cluster_id, k
+        );
 
-    // // Incremental minimization of auxiliary variables.
+        let is_selected = |variable: i32| {
+            model.get(&variable).copied().unwrap_or(false)
+        };
+
+        let created_variables = (0..rows_vars)
+            .filter(|v| {
+                (0..cols_vars).any(|c| {
+                    is_selected(vars_composition[*v * cols_vars + c])
+                })
+            })
+            .count();
+
+        let mut model_aux_signals = vec![None; rows_vars];
+        let mut reconstructed_expressions: Vec<BTreeMap<usize, BigInt>> = cluster
+            .iter()
+            .map(|&expression_id| expression[expression_id].1.clone())
+            .collect();
+
+        for v in 0..rows_vars {
+            let selected_sources: Vec<usize> = (0..cols_vars)
+                .filter(|c| {
+                    is_selected(vars_composition[v * cols_vars + *c])
+                })
+                .collect();
+
+            if selected_sources.is_empty() {
+                continue;
+            }
+
+            assert_eq!(
+                selected_sources.len(),
+                2,
+                "An auxiliary variable must use exactly two sources"
+            );
+
+            let signal_a = if selected_sources[0] < coeffs_and_vars.len() {
+                coeffs_and_vars[selected_sources[0]]
+            } else {
+                model_aux_signals[selected_sources[0] - coeffs_and_vars.len()]
+                    .unwrap_or_else(|| panic!("Auxiliary source has not been reconstructed"))
+            };
+            let signal_b = if selected_sources[1] < coeffs_and_vars.len() {
+                coeffs_and_vars[selected_sources[1]]
+            } else {
+                model_aux_signals[selected_sources[1] - coeffs_and_vars.len()]
+                    .unwrap_or_else(|| panic!("Auxiliary source has not been reconstructed"))
+            };
+
+            // Find an expression that uses this auxiliary, directly or through a later
+            // auxiliary, and still contains both sources after earlier substitutions.
+            let target_expression = (0..rows_expr)
+                .find(|&e| {
+                    let mut pending = vec![v];
+                    let mut visited = vec![false; rows_vars];
+
+                    while let Some(current) = pending.pop() {
+                        if visited[current] {
+                            continue;
+                        }
+                        visited[current] = true;
+
+                        if is_selected(get_expr_uses(e, current)) {
+                            let coeffs = &reconstructed_expressions[e];
+                            if coeffs
+                                .get(&signal_a)
+                                .map_or(false, |coeff| coeff != &BigInt::from(0))
+                                && coeffs
+                                    .get(&signal_b)
+                                    .map_or(false, |coeff| coeff != &BigInt::from(0))
+                            {
+                                return true;
+                            }
+                        }
+
+                        for next in (current + 1)..rows_vars {
+                            if is_selected(get_v_composition(
+                                next,
+                                coeffs_and_vars.len() + current,
+                            )) {
+                                pending.push(next);
+                            }
+                        }
+                    }
+
+                    false
+                });
+            let Some(target_expression) = target_expression else {
+                println!(
+                    "[Cadical] Cluster {} -> SAT model cannot materialize auxiliary {}; \
+                    stopping after {} valid auxiliaries",
+                    cluster_id,
+                    v,
+                    model_aux_signals.iter().filter(|aux| aux.is_some()).count()
+                );
+                return;
+            };
+
+            let expr_coeffs = &reconstructed_expressions[target_expression];
+            let raw_coeff_a = expr_coeffs[&signal_a].clone();
+            let raw_coeff_b = expr_coeffs[&signal_b].clone();
+
+            let ratio = modular_arithmetic::div(&raw_coeff_b, &raw_coeff_a, field)
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "Cannot calculate ratio for selected sources in cluster {}",
+                        cluster_id
+                    )
+                });
+
+            let pair = (
+                signal_a,
+                signal_b,
+                BigInt::from(1),
+                ratio,
+            );
+
+            let is_new_auxiliary = !aux_signals.contains_key(&pair);
+
+            // println!("\n========== AUXILIARY DEBUG ==========");
+            // println!("Cluster: {}", cluster_id);
+            // println!("Auxiliary index: {}", v);
+            // println!("Selected columns: {:?}", selected_sources);
+            // println!("Signal A: {} (coeff: {})", signal_a, raw_coeff_a);
+            // println!("Signal B: {} (coeff: {})", signal_b, raw_coeff_b);
+            // // println!("Ratio: {}", ratio);
+            // println!("Pair: {:?}", pair);
+
+            // println!("Current auxiliary signals:");
+            // println!("{:?}", model_aux_signals);
+
+            // println!("=====================================");
+
+            // println!("\nExpressions containing both selected signals:");
+
+            // for &expression_id in cluster {
+            //     let coeffs = &expression[expression_id].1;
+
+            //     if coeffs.contains_key(&signal_a)
+            //         && coeffs.contains_key(&signal_b)
+            //     {
+            //         println!(
+            //             "Expression {} (constraint {}): coeff_a={}, coeff_b={}",
+            //             expression_id,
+            //             expression[expression_id].0,
+            //             coeffs[&signal_a],
+            //             coeffs[&signal_b]
+            //         );
+            //     }
+            // }
+            let (auxiliary, modified_constraint_ids) =
+                apply_pair_to_cluster(
+                    storage,
+                    cluster,
+                    expression,
+                    pair.clone(),
+                    aux_signals,
+                    next_aux,
+                    non_linear_map,
+                    field,
+                );
+
+            // println!(
+            //     "Modified constraints for auxiliary {}: {:?}",
+            //     v,
+            //     modified_constraint_ids
+            // );
+
+            if modified_constraint_ids.is_empty() {
+                println!(
+                    "[Cadical] Cluster {} -> SAT model cannot materialize auxiliary {}; \
+                    stopping after {} valid auxiliaries",
+                    cluster_id,
+                    v,
+                    model_aux_signals.iter().filter(|aux| aux.is_some()).count()
+                );
+                return;
+            }
+
+            for reconstructed_expression in &mut reconstructed_expressions {
+                replace_pair_in_expression(
+                    reconstructed_expression,
+                    &pair,
+                    auxiliary,
+                    field,
+                );
+            }
+
+            if is_new_auxiliary {
+                let definition_id = storage
+                    .get_ids()
+                    .last()
+                    .copied()
+                    .expect(
+                        "new auxiliary must have a defining constraint",
+                    );
+
+                auxiliary_constraint_ids.insert(
+                    auxiliary,
+                    definition_id,
+                );
+            }
+
+            model_aux_signals[v] = Some(auxiliary);
+        }
+
+        // ------------------------------------------------------------
+        // Mostrar el modelo encontrado
+        // ------------------------------------------------------------
+
+        if created_variables > 0 {
+            println!("New constraints:");
+
+            let mut introduced = 0;
+
+            for v in 0..created_variables {
+                let mut terms = Vec::new();
+
+                for c in 0..cols_vars {
+                    if !is_selected(
+                        vars_composition[v * cols_vars + c],
+                    ) {
+                        continue;
+                    }
+
+                    if c < coeffs_and_vars.len() {
+                        let signal = &coeffs_and_vars[c];
+
+                        terms.push(format!("x{}", signal));
+                    } else {
+                        let previous_aux =
+                            c - coeffs_and_vars.len();
+
+                        terms.push(format!(
+                            "x{}",
+                            model_aux_signals[previous_aux].unwrap()
+                        ));
+                    }
+                }
+
+                if !terms.is_empty() {
+                    let auxiliary = model_aux_signals[v].unwrap();
+
+                    println!(
+                        "  x{} = {}",
+                        auxiliary,
+                        terms.join(" + ")
+                    );
+
+                    introduced += 1;
+                }
+            }
+
+            println!(
+                "Introduced variables ({}):",
+                introduced
+            );
+
+            for v in 0..created_variables {
+                println!(
+                    "  x{}",
+                    model_aux_signals[v].unwrap()
+                );
+            }
+
+            println!("Transformed expressions:");
+
+            for e in 0..rows_expr {
+                let expression_id = cluster[e];
+                let mut terms = Vec::new();
+
+                if let Some(constant) =
+                    expression[expression_id].1.get(&0)
+                {
+                    if constant != &BigInt::from(0) {
+                        terms.push(constant.to_string());
+                    }
+                }
+
+                for v in 0..rows_vars {
+                    if is_selected(
+                        expr_use_vars[e * cols_expr + v],
+                    ) {
+                        terms.push(format!(
+                            "x{}",
+                            model_aux_signals[v].unwrap()
+                        ));
+                    }
+                }
+
+                println!(
+                    "  expression {}: {}",
+                    expression_id,
+                    terms.join(" + ")
+                );
+            }
+        }
+    } else {
+        println!(
+            "[Cadical] Cluster {} -> No SAT solution found",
+            cluster_id
+        );
+    }
+
+    // Increasing minimization of auxiliary variables.
     // for k in 1..rows_vars + 1 {
+    
+    // Decreasing minimization of auxiliary variables
+    // for k in (1..rows_vars + 1).rev() {
     //     let mut assumptions = Vec::new();
-
     //     for v in 0..k {
     //         assumptions.push(row_nonempty[v]);
     //     }
-
     //     for v in k..rows_vars {
     //         assumptions.push(-row_nonempty[v]);
     //     }
@@ -2853,32 +3028,99 @@ fn variables_optimization_cadical(
     //                     "An auxiliary variable must use exactly two sources"
     //                 );
 
+    //                 // Busca una expresión que utilice (directa o indirectamente) la variable v
+    //                 // para extraer los coeficientes reales de sus señales base y normalizar la proporción
+    //                 let mut target_expr_idx = None;
+    //                 for e in 0..rows_expr {
+    //                     // Comprobamos si la variable raíz usada por `e` alcanza a `v`
+    //                     let mut reaches_v = is_selected(get_expr_uses(e, v));
+    //                     if !reaches_v {
+    //                         // Recorremos hacia arriba desde v hasta la raíz de e
+    //                         let mut curr = v;
+    //                         while curr < rows_vars {
+    //                             if is_selected(get_expr_uses(e, curr)) {
+    //                                 reaches_v = true;
+    //                                 break;
+    //                             }
+    //                             let mut parent = None;
+    //                             for next_v in (curr + 1)..rows_vars {
+    //                                 if is_selected(get_v_composition(
+    //                                     next_v,
+    //                                     coeffs_and_vars.len() + curr,
+    //                                 )) {
+    //                                     parent = Some(next_v);
+    //                                     break;
+    //                                 }
+    //                             }
+    //                             match parent {
+    //                                 Some(p) => curr = p,
+    //                                 None => break,
+    //                             }
+    //                         }
+    //                     }
+    //                     if reaches_v {
+    //                         target_expr_idx = Some(e);
+    //                         break;
+    //                     }
+    //                 }
+
+    //                 let expr_coeffs = &expression[cluster[target_expr_idx.unwrap()]].1;
+
+    //                 // Obtiene (señal, coeficiente_efectivo_en_expresión) de una columna
     //                 let source = |column: usize, model_aux_signals: &[Option<usize>]| {
     //                     if column < coeffs_and_vars.len() {
-    //                         (coeffs_and_vars[column].0, coeffs_and_vars[column].1.clone())
+    //                         let sig = coeffs_and_vars[column];
+    //                         (sig, expr_coeffs[&sig].clone())
     //                     } else {
     //                         let previous_aux = column - coeffs_and_vars.len();
-
-    //                         (model_aux_signals[previous_aux].unwrap(), BigInt::from(1))
+    //                         // El coeficiente efectivo del auxiliar previo es el coeficiente
+    //                         // de su primera señal base en `expr_coeffs` (ya que su propio coeff_a se normalizó a 1)
+    //                         let mut first_base_col = previous_aux;
+    //                         loop {
+    //                             let first_child = (0..cols_vars)
+    //                                 .find(|&c| {
+    //                                     is_selected(vars_composition[first_base_col * cols_vars + c])
+    //                                 })
+    //                                 .unwrap();
+    //                             if first_child < coeffs_and_vars.len() {
+    //                                 let sig = coeffs_and_vars[first_child];
+    //                                 break (
+    //                                     model_aux_signals[previous_aux].unwrap(),
+    //                                     expr_coeffs[&sig].clone(),
+    //                                 );
+    //                             } else {
+    //                                 first_base_col = first_child - coeffs_and_vars.len();
+    //                             }
+    //                         }
     //                     }
     //                 };
 
-    //                 let (signal_a, coeff_a) = source(selected_sources[0], &model_aux_signals);
-    //                 let (signal_b, coeff_b) = source(selected_sources[1], &model_aux_signals);
-    //                 let pair = (signal_a, signal_b, coeff_a, coeff_b);
+    //                 let (signal_a, raw_coeff_a) = source(selected_sources[0], &model_aux_signals);
+    //                 let (signal_b, raw_coeff_b) = source(selected_sources[1], &model_aux_signals);
+
+    //                 // Normalizamos como en el greedy: aux = 1 * signal_a + (raw_coeff_b / raw_coeff_a) * signal_b
+    //                 let ratio = modular_arithmetic::div(&raw_coeff_b, &raw_coeff_a, field).unwrap_or_else(|_| panic!("Division in field must succeed for non-zero coefficient"));
+    //                 let pair = (signal_a, signal_b, BigInt::from(1), ratio);
 
     //                 let is_new_auxiliary = !aux_signals.contains_key(&pair);
 
-    //                 let auxiliary = apply_pair_to_cluster(
+    //                 let (auxiliary, modified_constraint_ids) = apply_pair_to_cluster(
     //                     storage,
     //                     cluster,
     //                     expression,
-    //                     pair,
+    //                     pair.clone(), //
     //                     aux_signals,
     //                     next_aux,
     //                     non_linear_map,
     //                     field,
     //                 );
+
+    //                 if modified_constraint_ids.is_empty() {
+    //                     panic!(
+    //                         "CaDiCaL selected an auxiliary for cluster {} that cannot be materialized",
+    //                         cluster_id
+    //                     );
+    //                 }
 
     //                 if is_new_auxiliary {
     //                     let definition_id = storage
@@ -2907,8 +3149,8 @@ fn variables_optimization_cadical(
     //                         }
 
     //                         if c < coeffs_and_vars.len() {
-    //                             let (signal, coefficient) = &coeffs_and_vars[c];
-    //                             terms.push(format!("{} * x{}", coefficient, signal));
+    //                             let signal = &coeffs_and_vars[c];
+    //                             terms.push(format!("x{}", signal));
     //                         } else {
     //                             let previous_aux = c - coeffs_and_vars.len();
     //                             terms.push(format!("x{}", model_aux_signals[previous_aux].unwrap()));
@@ -2963,6 +3205,8 @@ fn variables_optimization_cadical(
     //         }
     //     }
     // }
+
+   
 }
 
 fn export_expr_clusters_json(
