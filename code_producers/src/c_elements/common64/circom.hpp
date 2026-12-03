@@ -6,6 +6,14 @@
 #include <mutex>
 #include <condition_variable>
 #include <thread>
+#include <assert.h>
+
+// Runs when an assert of the circuit fails (also `===` with --sanity_check >= 1): `report`
+// prints the failure. To handle it differently, e.g. record the error in ctx and let the
+// witness computation finish, define CIRCOM_ASSERT_FAILED before this header is included.
+#ifndef CIRCOM_ASSERT_FAILED
+#define CIRCOM_ASSERT_FAILED(ctx, report) do { report; assert(false); } while (0)
+#endif
 
 //#include "fr.hpp"
 
