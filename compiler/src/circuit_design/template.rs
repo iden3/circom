@@ -228,13 +228,6 @@ impl TemplateCodeInfo {
                 component_offset(),
                 &self.number_of_components.to_string()
             ));
-        } else{
-            create_body.push(format!(
-                "{}->componentMemory[{}].subcomponents = new uint[{}];",
-                CIRCOM_CALC_WIT,
-                component_offset(),
-                &self.number_of_components.to_string()
-            ));
         }
 	if self.has_parallel_sub_cmp {
             create_body.push(format!(
