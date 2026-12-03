@@ -16,20 +16,50 @@ fn log_substitutions(substitutions: &LinkedList<S>, writer: &mut Option<Substitu
     }
 }
 
-#[derive(Default, Clone)]
-struct Cluster {
-    constraints: LinkedList<C>,
+// What build_clusters needs from an element: the signals it links. Linear constraints and
+// equalities (stored as signal pairs, see EqPair) are clustered by the same code.
+trait ClusterItem {
+    type Signals: IntoIterator<Item = usize>;
+    fn signals(&self) -> Self::Signals;
+    fn skip(&self) -> bool {
+        false
+    }
+}
+impl ClusterItem for C {
+    type Signals = HashSet<usize>;
+    fn signals(&self) -> HashSet<usize> {
+        C::take_cloned_signals(self)
+    }
+    fn skip(&self) -> bool {
+        self.is_empty()
+    }
+}
+impl ClusterItem for crate::EqPair {
+    type Signals = [usize; 2];
+    fn signals(&self) -> [usize; 2] {
+        [self.0, self.1]
+    }
+}
+
+#[derive(Clone)]
+struct Cluster<T = C> {
+    constraints: LinkedList<T>,
     num_signals: usize
 }
-impl Cluster {
-    pub fn new(constraint: C, num_signals: usize) -> Cluster {
+impl<T> Default for Cluster<T> {
+    fn default() -> Self {
+        Cluster { constraints: LinkedList::new(), num_signals: 0 }
+    }
+}
+impl<T> Cluster<T> {
+    pub fn new(constraint: T, num_signals: usize) -> Cluster<T> {
         let mut new = Cluster::default();
         LinkedList::push_back(&mut new.constraints, constraint);
         new.num_signals = num_signals;
         new
     }
 
-    pub fn merge(mut c0: Cluster, mut c1: Cluster) -> Cluster {
+    pub fn merge(mut c0: Cluster<T>, mut c1: Cluster<T>) -> Cluster<T> {
         let mut result = Cluster::default();
         LinkedList::append(&mut result.constraints, &mut c0.constraints);
         LinkedList::append(&mut result.constraints, &mut c1.constraints);
@@ -42,8 +72,11 @@ impl Cluster {
     }
 }
 
-fn build_clusters(linear: LinkedList<C>, no_vars: usize) -> Vec<Cluster> {
-    type ClusterArena = Vec<Option<Cluster>>;
+fn build_clusters<T: ClusterItem, I>(linear: I, no_vars: usize) -> Vec<Cluster<T>>
+where
+    I: IntoIterator<Item = T>,
+    I::IntoIter: ExactSizeIterator,
+{
     type ClusterPath = Vec<usize>;
     fn shrink_jumps_and_find(c_to_c: &mut ClusterPath, org: usize) -> usize {
         let mut current = org;
@@ -58,7 +91,7 @@ fn build_clusters(linear: LinkedList<C>, no_vars: usize) -> Vec<Cluster> {
         current
     }
 
-    fn arena_merge(arena: &mut ClusterArena, c_to_c: &mut ClusterPath, src: usize, dest: usize) {
+    fn arena_merge<T>(arena: &mut Vec<Option<Cluster<T>>>, c_to_c: &mut ClusterPath, src: usize, dest: usize) {
         let current_dest = shrink_jumps_and_find(c_to_c, dest);
         let current_src = shrink_jumps_and_find(c_to_c, src);
         let c0 = std::mem::replace(&mut arena[current_dest], None).unwrap_or_default();
@@ -68,15 +101,16 @@ fn build_clusters(linear: LinkedList<C>, no_vars: usize) -> Vec<Cluster> {
         c_to_c[current_src] = current_dest;
     }
 
-    let no_linear = LinkedList::len(&linear);
-    let mut arena = ClusterArena::with_capacity(no_linear);
+    let linear = linear.into_iter();
+    let no_linear = linear.len();
+    let mut arena: Vec<Option<Cluster<T>>> = Vec::with_capacity(no_linear);
     let mut cluster_to_current = ClusterPath::with_capacity(no_linear);
     let mut signal_to_cluster = vec![no_linear; no_vars];
     for constraint in linear {
-        if !constraint.is_empty(){
-            let signals = C::take_cloned_signals(&constraint);
-            let dest = ClusterArena::len(&arena);
-            ClusterArena::push(&mut arena, Some(Cluster::new(constraint, signals.len())));
+        if !constraint.skip(){
+            let signals: Vec<usize> = constraint.signals().into_iter().collect();
+            let dest = Vec::len(&arena);
+            Vec::push(&mut arena, Some(Cluster::new(constraint, signals.len())));
             Vec::push(&mut cluster_to_current, dest);
             for signal in signals {
                 let prev = signal_to_cluster[signal];
@@ -123,42 +157,48 @@ fn rebuild_witness(
     map
 }
 
+// Rebuilds the equality constraint {s_a: c_a, s_b: -c_a} with its original coefficient, for
+// the case where both signals are forbidden and the equality is kept.
+// transform_expression_to_constraint_form negates the expression, hence -c_a * s_a + c_a * s_b.
+fn equality_constraint(s_a: usize, s_b: usize, c_a: &BigInt, field: &BigInt) -> C {
+    let neg_c_a = circom_algebra::modular_arithmetic::mul(&BigInt::from(-1), c_a, field);
+    let term_a = A::mul(&A::Number { value: neg_c_a }, &A::Signal { symbol: s_a }, field);
+    let term_b = A::mul(&A::Number { value: c_a.clone() }, &A::Signal { symbol: s_b }, field);
+    let expr = A::add(&term_a, &term_b, field);
+    A::transform_expression_to_constraint_form(expr, field).unwrap()
+}
+
+// (from, to): signal `from` is replaced by signal `to`.
+type SubPair = (usize, usize);
+
 fn eq_cluster_simplification(
-    mut cluster: Cluster,
+    cluster: Cluster<crate::EqPair>,
     forbidden: &HashSet<usize>,
     field: &BigInt,
-) -> (LinkedList<S>, LinkedList<C>) {
+) -> (Vec<SubPair>, LinkedList<C>) {
     if Cluster::size(&cluster) == 1 {
-        let mut substitutions = LinkedList::new();
+        let mut substitutions = Vec::new();
         let mut constraints = LinkedList::new();
-        let constraint = LinkedList::pop_back(&mut cluster.constraints).unwrap();
-        let signals: Vec<_> = C::take_cloned_signals_ordered(&constraint).iter().cloned().collect();
-        let s_0 = signals[0];
-        let s_1 = signals[1];
+        let (s_0, s_1, c_0) = cluster.constraints.front().unwrap(); // s_0 < s_1
+        let (s_0, s_1) = (*s_0, *s_1);
         if HashSet::contains(forbidden, &s_0) && HashSet::contains(forbidden, &s_1) {
-            LinkedList::push_back(&mut constraints, constraint);
+            LinkedList::push_back(&mut constraints, equality_constraint(s_0, s_1, c_0, field));
         } else if HashSet::contains(forbidden, &s_0) {
-            LinkedList::push_back(
-                &mut substitutions,
-                S::new(s_1, A::Signal { symbol: s_0 }).unwrap(),
-            );
+            substitutions.push((s_1, s_0));
         } else if HashSet::contains(forbidden, &s_1) {
-            LinkedList::push_back(
-                &mut substitutions,
-                S::new(s_0, A::Signal { symbol: s_1 }).unwrap(),
-            );
+            substitutions.push((s_0, s_1));
         } else {
             let (l, r) = if s_0 > s_1 { (s_0, s_1) } else { (s_1, s_0) };
-            LinkedList::push_back(&mut substitutions, S::new(l, A::Signal { symbol: r }).unwrap());
+            substitutions.push((l, r));
         }
         (substitutions, constraints)
     } else {
         let mut cons = LinkedList::new();
-        let mut subs = LinkedList::new();
+        let mut subs = Vec::new();
         let (mut remains, mut min_remains) = (BTreeSet::new(), None);
         let (mut remove, mut min_remove) = (HashSet::new(), None);
-        for c in cluster.constraints {
-            for signal in C::take_cloned_signals_ordered(&c) {
+        for (a, b, _c) in &cluster.constraints {
+            for &signal in &[*a, *b] {
                 if HashSet::contains(&forbidden, &signal) {
                     BTreeSet::insert(&mut remains, signal);
                     min_remains = Some(min_remains.map_or(signal, |s| std::cmp::min(s, signal)));
@@ -187,8 +227,7 @@ fn eq_cluster_simplification(
         }
 
         for signal in remove {
-            let sub = S::new(signal, A::Signal { symbol: rh_signal }).unwrap();
-            LinkedList::push_back(&mut subs, sub);
+            subs.push((signal, rh_signal));
         }
 
         (subs, cons)
@@ -196,17 +235,17 @@ fn eq_cluster_simplification(
 }
 
 fn eq_simplification(
-    equalities: LinkedList<C>,
+    equalities: Vec<crate::EqPair>,
     forbidden: Arc<HashSet<usize>>,
     no_vars: usize,
     field: &BigInt,
     substitution_log: &mut Option<SubstitutionJSON>,
-) -> (LinkedList<S>, LinkedList<C>) {
+) -> (Vec<SubPair>, LinkedList<C>) {
     use std::sync::mpsc;
     use threadpool::ThreadPool;
     let field = Arc::new(field.clone());
     let mut constraints = LinkedList::new();
-    let mut substitutions = LinkedList::new();
+    let mut substitutions: Vec<SubPair> = Vec::new();
     let clusters = build_clusters(equalities, no_vars);
     let (cluster_tx, simplified_rx) = mpsc::channel();
     let pool = ThreadPool::new(num_cpus::get());
@@ -219,7 +258,7 @@ fn eq_simplification(
         if Cluster::size(&cluster) == 1 {
             let (mut subs, cons) = eq_cluster_simplification(cluster, &forbidden, &field);
             aux_constraints[id] = cons;
-            LinkedList::append(&mut substitutions, &mut subs);
+            substitutions.append(&mut subs);
             single_clusters += 1;
         } else {
             let cluster_tx = cluster_tx.clone();
@@ -241,12 +280,18 @@ fn eq_simplification(
     for _ in 0..(no_clusters - single_clusters) {
         let (id, (mut subs, cons)) = simplified_rx.recv().unwrap();
         aux_constraints[id] = cons;
-        LinkedList::append(&mut substitutions, &mut subs);
+        substitutions.append(&mut subs);
     }
     for id in 0..no_clusters {
         LinkedList::append(&mut constraints, &mut aux_constraints[id]);
     }
-    log_substitutions(&substitutions, substitution_log);
+    if substitution_log.is_some() {
+        let as_subs: LinkedList<S> = substitutions
+            .iter()
+            .map(|(from, to)| S::new(*from, A::Signal { symbol: *to }).unwrap())
+            .collect();
+        log_substitutions(&as_subs, substitution_log);
+    }
     (substitutions, constraints)
 }
 
@@ -435,21 +480,13 @@ fn build_relevant_set(
     }
 }
 
-fn remove_not_relevant(substitutions: &mut SEncoded, relevant: &HashSet<usize>) {
-    let signals: Vec<_> = substitutions.keys().cloned().collect();
-    for signal in signals {
-        if !HashSet::contains(&relevant, &signal) {
-            SEncoded::remove(substitutions, &signal);
-        }
-    }
-}
-
 
 // returns the constraints, the assignment of the witness and the number of inputs in the witness
 pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, usize) {
     use super::non_linear_utils::obtain_and_simplify_non_linear;
     use circom_algebra::simplification_utils::build_encoded_fast_substitutions;
     use circom_algebra::simplification_utils::fast_encoded_constraint_substitution;
+    use circom_algebra::simplification_utils::fast_signal_constraint_substitution;
     use std::time::SystemTime;
 
     let mut substitution_log =
@@ -463,7 +500,7 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
     let field = smp.field.clone();
     let forbidden = Arc::new(std::mem::replace(&mut smp.forbidden, HashSet::with_capacity(0)));
     let no_labels = Simplifier::no_labels(smp);
-    let equalities = std::mem::replace(&mut smp.equalities, LinkedList::new());
+    let equalities = std::mem::replace(&mut smp.equalities, Vec::new());
     let max_signal = smp.max_signal;
     let mut cons_equalities = std::mem::replace(&mut smp.cons_equalities, LinkedList::new());
     let mut linear = std::mem::replace(&mut smp.linear, LinkedList::new());
@@ -497,21 +534,31 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
         );
 
         LinkedList::append(&mut lconst, &mut cons);
-        let mut substitutions = build_encoded_fast_substitutions(subs);
+        // Equality substitutions are signal -> signal: apply them with a usize map instead of
+        // building an ArithmeticExpression for each one.
+        let mut signal_sub: HashMap<usize, usize> = HashMap::with_capacity(subs.len());
+        for (from, to) in &subs {
+            signal_sub.insert(*from, *to);
+            deleted.insert(*from);
+        }
         for constraint in &mut linear {
-            if fast_encoded_constraint_substitution(constraint, &substitutions, &field){
+            if fast_signal_constraint_substitution(constraint, &signal_sub, &field){
                 C::fix_constraint(constraint, &field);
             }
         }
         for constraint in &mut cons_equalities {
-            if fast_encoded_constraint_substitution(constraint, &substitutions, &field){
+            if fast_signal_constraint_substitution(constraint, &signal_sub, &field){
                 C::fix_constraint(constraint, &field);
             }
         }
-        for signal in substitutions.keys().cloned() {
-            deleted.insert(signal);
+        drop(signal_sub);
+        // Only the relevant ones are kept as encoded substitutions.
+        let mut substitutions: SEncoded = HashMap::new();
+        for (from, to) in subs {
+            if relevant_signals.contains(&from) {
+                substitutions.insert(from, A::Signal { symbol: to });
+            }
         }
-        remove_not_relevant(&mut substitutions, &relevant_signals);
         let _dur = now.elapsed().unwrap().as_millis();
         // println!("End of single assignment simplification: {} ms", dur);
         substitutions
