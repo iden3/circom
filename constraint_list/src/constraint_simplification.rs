@@ -639,10 +639,9 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
             deleted.insert(*sub.from());
         }
         lconst.append(&mut constants);
+        let encoded = build_encoded_fast_substitutions(substitutions.clone());
         for constraint in &mut lconst {
-            for substitution in &substitutions {
-                C::apply_substitution(constraint, substitution, &field);
-            }
+            fast_encoded_constraint_substitution(constraint, &encoded, &field);
             C::fix_constraint(constraint, &field);
         }
         linear = apply_substitution_to_map(
