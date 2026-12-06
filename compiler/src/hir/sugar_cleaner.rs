@@ -152,11 +152,11 @@ fn extend_substitution(
     context: &Context,
 ) -> Vec<Statement> {
     use Statement::Substitution;
-    if let Substitution { rhe, access, .. } = stmt {
+    if let Substitution { var, rhe, access, .. } = stmt {
         let mut expands = extend_expression(rhe, state, context).initializations;
         
         let mut inits = vec![];
-        for acc in access {
+        for acc in access.iter_mut() {
             if let Access::ArrayAccess(e) = acc {
                 let mut expand = extend_expression(e, state, context);
                 inits.append(&mut expand.initializations);
@@ -166,6 +166,17 @@ fn extend_substitution(
             }
         }
         expands.append(&mut inits);
+
+        // If an array literal reads the variable being assigned (or its index does),
+        // evaluate it into a temporary first so element-by-element lowering cannot
+        // read elements overwritten earlier in the same assignment.
+        if rhe.is_array()
+            && (array_uses_variable(rhe, var) || access_uses_variable(access, var))
+        {
+            let id = state.produce_id();
+            *rhe = rmv_sugar(&id, rhe.clone(), &mut expands);
+        }
+
         expands
     } else {
         unreachable!()
@@ -489,6 +500,37 @@ fn sugar_filter(elements: &mut Vec<Expression>, state: &mut State, inits: &mut V
         } else {
             elements.push(elem);
         }
+    }
+}
+
+fn array_uses_variable(expr: &Expression, target: &str) -> bool {
+    use Expression::*;
+    match expr {
+        ArrayInLine { values, .. } => values.iter().any(|v| expression_uses_variable(v, target)),
+        UniformArray { value, dimension, .. } => {
+            expression_uses_variable(value, target) || expression_uses_variable(dimension, target)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn access_uses_variable(access: &[Access], target: &str) -> bool {
+    access.iter().any(|acc| match acc {
+        Access::ArrayAccess(expr) => expression_uses_variable(expr, target),
+        Access::ComponentAccess(_) => false,
+    })
+}
+
+fn expression_uses_variable(expr: &Expression, target: &str) -> bool {
+    use Expression::*;
+    match expr {
+        Number(..) => false,
+        Variable { name, access, .. } => name == target || access_uses_variable(access, target),
+        InfixOp { lhe, rhe, .. } => {
+            expression_uses_variable(lhe, target) || expression_uses_variable(rhe, target)
+        }
+        PrefixOp { rhe, .. } | ParallelOp { rhe, .. } => expression_uses_variable(rhe, target),
+        _ => unreachable!(),
     }
 }
 
