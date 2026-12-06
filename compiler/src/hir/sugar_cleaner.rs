@@ -106,13 +106,36 @@ fn extend_block(stmt: &mut Statement, state: &mut State, context: &Context) -> V
 fn extend_while(stmt: &mut Statement, state: &mut State, context: &Context) -> Vec<Statement> {
     use Statement::While;
     if let While { cond, stmt, .. } = stmt {
-        let mut expands = extend_statement(stmt, state, context);
-        let mut cond_extension = extend_expression(cond, state, context);
-        expands.append(&mut cond_extension.initializations);
+        // Expand the loop condition before the body so fresh temporary ids
+        // allocated for the condition are not reused inside the loop block.
+        let mut cond_inits = extend_expression(cond, state, context).initializations;
         let mut expr = vec![cond.clone()];
-        sugar_filter(&mut expr, state, &mut expands);
+        sugar_filter(&mut expr, state, &mut cond_inits);
         *cond = expr.pop().unwrap();
-        expands
+
+        // Ensure the loop body is a Block so any sugar lifted from an unbraced
+        // body (and any condition re-evaluation) stays inside the loop.
+        if !stmt.is_block() {
+            let meta = stmt.get_meta().clone();
+            let inner = *stmt.clone();
+            *stmt = Box::new(Statement::Block { meta, stmts: vec![inner] });
+        }
+        let body_expands = extend_statement(stmt, state, context);
+        debug_assert!(body_expands.is_empty());
+
+        // Recompute any temporaries lifted from the loop condition at the end of
+        // each iteration, without re-declaring them so they update the variables
+        // read by `cond`.
+        if !cond_inits.is_empty() {
+            let mut recompute: Vec<Statement> =
+                cond_inits.iter().filter(|s| !s.is_declaration()).cloned().collect();
+            map_substitutions(&mut recompute);
+            if let Statement::Block { stmts, .. } = stmt.as_mut() {
+                stmts.append(&mut recompute);
+            }
+        }
+
+        cond_inits
     } else {
         unreachable!()
     }
