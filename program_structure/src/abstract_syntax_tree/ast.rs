@@ -6,8 +6,12 @@ use serde_derive::{Deserialize, Serialize};
 pub enum Pragma {
     Version(Meta, FileID, Version),
     CustomGates(Meta ,FileID),
+    Prime(Meta, FileID, Vec<(Meta, String)>),
     Unrecognized,
 }
+
+// A 'pragma prime p1, ..., pn;' directive: its location and the declared names, each with its location
+pub type PrimePragma = (Meta, Vec<(Meta, String)>);
 
 pub trait FillMeta {
     fn fill(&mut self, file_id: usize, elem_id: &mut usize);
@@ -87,6 +91,8 @@ pub struct AST {
     pub compiler_version: Option<Version>,
     pub custom_gates: bool,
     pub custom_gates_declared: bool,
+    // all the 'pragma prime' directives of the file, in order (empty if it has none).
+    pub prime_pragmas: Vec<PrimePragma>,
     pub includes: Vec<String>,
     pub definitions: Vec<Definition>,
     pub main_component: Option<MainComponent>,
@@ -102,6 +108,7 @@ impl AST {
     ) -> (AST,Vec<Report>) {
         let mut custom_gates = None;
         let mut compiler_version = None;
+        let mut prime_pragmas = Vec::new();
         let mut reports = Vec::new();
         for p in pragmas {
             match p {
@@ -116,6 +123,7 @@ impl AST {
                         ReportCode::MultiplePragma, location.start..location.end, file_id)),
                     None => custom_gates = Some(true),
                 },
+                Pragma::Prime(location, _, primes) => prime_pragmas.push((location, primes)),
                 Pragma::Unrecognized => {}, //This error is previously handled, and the
                                             //parsing continues to catch more parsing errors.
             }
@@ -130,6 +138,7 @@ impl AST {
             compiler_version,
             custom_gates: custom_gates.unwrap_or(false),
             custom_gates_declared,
+            prime_pragmas,
             includes,
             definitions,
             main_component,

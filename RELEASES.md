@@ -1,10 +1,16 @@
 # Release notes
 
-## October 20, 2026 circom 2.2.4
+## December 17, 2026 circom 2.2.3
+#### ⚠️ Important changes
+- **The default prime is now bls12381** (the order of the scalar field of the BLS12-381 curve) instead of bn128. Circuits compiled without the option --prime are now compiled for bls12381: to keep using bn128, the option --prime bn128 must be given explicitly. More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/getting-started/compilation-options.md).
+- **Compiling with bn128 produces a warning**, since its security is compromised.
+
 #### Extensions
+- A new pragma is added: pragma prime, to declare the primes for which the templates and functions of a file are valid (pragma prime generic; or a list of primes, like pragma prime bn128, bls12381;). More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/circom-language/pragma.md#prime-pragma).
 - A new level 3 is added to the option —sanity_check: in addition to the checks of level 2, it introduces out of bounds checks (including negative indexes) in every array read/write and division by zero checks (operators / and \\) in the produced wasm and C++ witness generation code. More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/getting-started/compilation-options.md).
 
 #### Improvements
+- Updating the documentation and the getting started tutorial to the new default prime.
 - Improving documentation.
 - Adding an analysis that detects infinite loops in template calls (a template that, directly or indirectly, instantiates itself with same parameters) and reports an error.
 - Returning an error message instead of panicking when computing a modulo by zero (% 0) during constraint generation.

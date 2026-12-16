@@ -26,6 +26,19 @@ IdentifierListDef : Vec<String> = {
     },
 };
 
+// list of names of a 'pragma prime', each one with its location
+PrimeListDef : Vec<(Meta, String)> = {
+    <v:(<PrimeName> ",")*> <e:PrimeName> => {
+        let mut v = v;
+        v.push(e);
+        v
+    },
+};
+
+PrimeName : (Meta, String) = {
+    <s:@L> <name:IDENTIFIER> <e:@R> => (Meta::new(s,e), name),
+};
+
 Semicolon:() = {
     ";" => (),
     <s:@L> ! <e:@R> => errors.push(produce_report(ReportCode::MissingSemicolon, s..e, file_id))
@@ -39,7 +52,9 @@ Semicolon:() = {
 // their structure is the following: 
 // 'pragma circom "version of the compiler"' to indicate the version
 // or
-// 'pragma custom_templates' to indicate that we are allowing the definition of custom gates.
+// 'pragma custom_templates' to indicate that we are allowing the definition of custom gates
+// or
+// 'pragma prime generic' / 'pragma prime p1, ..., pn' to indicate the primes the file is valid for.
 
 ParsePragma:Pragma = {
     // version
@@ -53,6 +68,22 @@ ParsePragma:Pragma = {
         },
     // custom templates
     <s:@L> "pragma" "custom_templates" Semicolon  <e:@R> => Pragma::CustomGates(Meta::new(s,e), file_id),
+    // prime: 'pragma prime generic;' or 'pragma prime p1, ..., pn;'
+    // "prime" is matched as an identifier so that it does not become a reserved keyword
+    // any other identifier is reported as an unrecognized pragma, pointing to the identifier
+    <s:@L> "pragma" <ns:@L> <name: IDENTIFIER> <ne:@R> <primes: PrimeListDef> Semicolon <e:@R> => {
+        if name == "prime" {
+            Pragma::Prime(Meta::new(s,e), file_id, primes)
+        } else {
+            errors.push(produce_report(ReportCode::UnrecognizedPragma, ns..ne, file_id));
+            Pragma::Unrecognized
+        }
+    },
+    // 'pragma <identifier>;' without arguments (e.g. 'pragma prime;') is unrecognized, pointing to the identifier
+    "pragma" <ns:@L> IDENTIFIER <ne:@R> Semicolon => {
+        errors.push(produce_report(ReportCode::UnrecognizedPragma, ns..ne, file_id));
+        Pragma::Unrecognized
+    },
     // unrecognized
     "pragma" <!> Semicolon => match <>.error {
             ParseError::UnrecognizedToken { ref token, .. } => {

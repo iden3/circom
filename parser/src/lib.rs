@@ -9,9 +9,11 @@ lalrpop_mod!(pub lang);
 
 mod include_logic;
 mod parser_logic;
+mod prime_pragma;
 mod syntax_sugar_remover;
 
 use include_logic::{FileStack, IncludesGraph};
+use prime_pragma::{check_prime_pragmas, check_prime_security, FilePrimePragmas};
 use num_bigint::BigInt;
 use program_structure::ast::{produce_compiler_version_report, produce_report, produce_report_with_message, produce_version_warning_report, Expression};
 use program_structure::error_code::ReportCode;
@@ -62,6 +64,7 @@ pub fn run_parser(
     version: &str,
     link_libraries: Vec<PathBuf>,
     field: &BigInt,     
+    prime: &str,
     flag_no_init: bool
 ) -> Result<(ProgramArchive, ReportCollection), (FileLibrary, ReportCollection)> {
     let mut file_library = FileLibrary::new();
@@ -69,7 +72,8 @@ pub fn run_parser(
     let mut main_components = Vec::new();
     let mut file_stack = FileStack::new(PathBuf::from(file));
     let mut includes_graph = IncludesGraph::new();
-    let mut warnings = Vec::new();
+    let mut warnings: ReportCollection = check_prime_security(prime).into_iter().collect();
+    let mut prime_pragma_files = Vec::new();
     let mut link_libraries2 = link_libraries.clone();
     let mut ext_link_libraries = vec![Path::new("").to_path_buf()];
     ext_link_libraries.append(&mut link_libraries2);
@@ -102,6 +106,11 @@ pub fn run_parser(
             )
             .map_err(|e| (file_library.clone(), vec![e]))?,
         );
+        prime_pragma_files.push(FilePrimePragmas {
+            path: path.clone(),
+            file_id,
+            pragmas: program.prime_pragmas,
+        });
         if program.custom_gates {
             check_custom_gates_version(
                 path,
@@ -110,6 +119,14 @@ pub fn run_parser(
             )
             .map_err(|e| (file_library.clone(), vec![e]))?
         }
+    }
+
+    // the prime pragmas are checked once every file is parsed, to group the files with each problem
+    let (mut prime_warnings, mut prime_errors) = check_prime_pragmas(&prime_pragma_files, prime);
+    warnings.append(&mut prime_warnings);
+    if prime_errors.len() > 0 {
+        warnings.append(&mut prime_errors);
+        return Err((file_library, warnings));
     }
 
     if main_components.len() == 0 {
