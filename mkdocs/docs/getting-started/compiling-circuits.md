@@ -57,6 +57,7 @@ However, to actually create a circuit, we have to create an instance of this tem
 
 ```text
 pragma circom 2.0.0;
+pragma prime generic;
 
 template Multiplier2() {
     signal input a;
