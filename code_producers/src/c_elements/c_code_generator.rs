@@ -135,7 +135,7 @@ pub fn component_offset() -> CInstruction {
 
 pub const COMPONENT_NAME: &str = "componentName";
 pub fn declare_component_name() -> CInstruction {
-    format!("std::string {}", COMPONENT_NAME)
+    format!("const std::string& {}", COMPONENT_NAME)
 }
 pub fn component_name() -> CInstruction {
     COMPONENT_NAME.to_string()
@@ -184,13 +184,13 @@ pub fn my_signal_start() -> CInstruction {
 pub const MY_TEMPLATE_NAME: &str = "myTemplateName";
 pub fn declare_my_template_name() -> CInstruction {
     format!(
-        "std::string {} = {}->componentMemory[{}].templateName",
+        "const std::string& {} = {}->componentMemory[{}].templateName",
         MY_TEMPLATE_NAME, CIRCOM_CALC_WIT, CTX_INDEX
     )
 }
 pub fn declare_my_template_name_function(name: &String) -> CInstruction {
     format!(
-        "std::string {} = \"{}\"",
+        "const char* {} = \"{}\"",
         MY_TEMPLATE_NAME, name.to_string()
     )
 }
@@ -202,7 +202,7 @@ pub fn my_template_name() -> CInstruction {
 pub const MY_COMPONENT_NAME: &str = "myComponentName";
 pub fn declare_my_component_name() -> CInstruction {
     format!(
-        "std::string {} = {}->componentMemory[{}].componentName",
+        "const std::string& {} = {}->componentMemory[{}].componentName",
         MY_COMPONENT_NAME, CIRCOM_CALC_WIT, CTX_INDEX
     )
 }
