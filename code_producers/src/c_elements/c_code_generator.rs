@@ -35,12 +35,24 @@ const G_TEMPLATE_INSTANCE_FUNCTIONS: &str = "listOfTemplateInstanceFunctions"; /
 const G_TEMPLATE_MESSAGES: &str = "listOfTemplateMessages"; // type string[T]
 
 // Local to functions
+// Local arrays (expaux, lvar, lvarcall) with more elements than this are allocated on the heap
+// instead of the stack: their size depends on the circuit, and a large one would overflow the
+// stack of the thread that computes the witness.
+const MAX_STACK_LOCAL_ARRAY: usize = 1024;
+fn declare_local_array(element_type: &str, name: &str, size: usize) -> CInstruction {
+    if size <= MAX_STACK_LOCAL_ARRAY {
+        format!("{} {}[{}]", element_type, name, size)
+    } else {
+        format!("std::vector<{0}> {1}_heap({2}); {0}* {1} = {1}_heap.data()", element_type, name, size)
+    }
+}
+
 pub const L_INTERMEDIATE_COMPUTATIONS_STACK: &str = "expaux"; // type PFrElements[]
 pub fn declare_expaux(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_FR_ELEMENT, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
+    declare_local_array(T_FR_ELEMENT, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
 }
 pub fn declare_64bit_expaux(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_U64, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
+    declare_local_array(T_U64, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
 }
 pub fn expaux(at: CInstruction) -> CInstruction {
     format!("{}[{}]", L_INTERMEDIATE_COMPUTATIONS_STACK, at)
@@ -51,18 +63,18 @@ pub fn store_expaux(at: CInstruction, value: CInstruction) -> CInstruction {
 
 pub const L_VAR_FUNC_CALL_STORAGE: &str = "lvarcall"; // type PFrElements[]
 pub fn declare_lvar_func_call(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_FR_ELEMENT, L_VAR_FUNC_CALL_STORAGE, size)
+    declare_local_array(T_FR_ELEMENT, L_VAR_FUNC_CALL_STORAGE, size)
 }
 pub fn declare_64bit_lvar_func_call(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_U64, L_VAR_FUNC_CALL_STORAGE, size)
+    declare_local_array(T_U64, L_VAR_FUNC_CALL_STORAGE, size)
 }
 
 pub const L_VAR_STORAGE: &str = "lvar"; // type PFrElements[]
 pub fn declare_lvar(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_FR_ELEMENT, L_VAR_STORAGE, size)
+    declare_local_array(T_FR_ELEMENT, L_VAR_STORAGE, size)
 }
 pub fn declare_64bit_lvar(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_U64, L_VAR_STORAGE, size)
+    declare_local_array(T_U64, L_VAR_STORAGE, size)
 }
 pub fn declare_lvar_pointer() -> CInstruction {
     format!("{}* {}", T_FR_ELEMENT, L_VAR_STORAGE)

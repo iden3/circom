@@ -2,6 +2,7 @@
 #define __CIRCOM_H
 
 #include <map>
+#include <vector>
 #include <gmp.h>
 #include <mutex>
 #include <condition_variable>
