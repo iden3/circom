@@ -181,6 +181,16 @@ fn extend_constraint_equality(
     if let ConstraintEquality { lhe, rhe, .. } = stmt {
         let mut expands = extend_expression(lhe, state, context).initializations;
         expands.append(&mut extend_expression(rhe, state, context).initializations);
+        // Lift a top-level call or inline switch on either side of `===` into a
+        // fresh variable; inline arrays are kept so `map_constraint_equalities`
+        // can expand them element by element.
+        for side in [lhe, rhe].iter_mut() {
+            if side.is_call() || side.is_switch() {
+                let mut expr = vec![(*side).clone()];
+                sugar_filter(&mut expr, state, &mut expands);
+                **side = expr.pop().unwrap();
+            }
+        }
         expands
     } else {
         unreachable!()
