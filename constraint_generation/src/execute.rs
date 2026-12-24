@@ -1293,10 +1293,16 @@ fn execute_expression(
     let expr_id = expr.get_meta().elem_id;
     let res_p = res.arithmetic_slice.clone();
     if let Some(slice) = res_p {
-        if slice.is_single() && can_be_simplified && !runtime.inside_unknown_loop{
-            let value = AExpressionSlice::unwrap_to_single(slice);
-            Analysis::computed(&mut runtime.analysis, expr_id, value);
-        } 
+        if slice.is_single() {
+            if can_be_simplified && !runtime.inside_unknown_loop {
+                let value = AExpressionSlice::unwrap_to_single(slice);
+                Analysis::computed(&mut runtime.analysis, expr_id, value);
+            } else {
+                // Record a non-constant value so an earlier or later iteration
+                // with a constant result cannot fold this expression away.
+                Analysis::computed(&mut runtime.analysis, expr_id, NonQuadratic);
+            }
+        }
     }
     Result::Ok(res)
 }
