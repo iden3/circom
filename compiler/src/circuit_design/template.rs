@@ -354,23 +354,34 @@ impl TemplateCodeInfo {
             let mut arguments = Vec::new();
 
             // add the parameters of the instance
+            // (under goldilocks, by value as u64, matching the extern_c header)
+            let goldilocks = producer.prime_str == "goldilocks";
             for arg in &self.arguments{
                 if arg.lengths.len() == 0{
                     // case single value
-                    let constant = arg.values[0].to_str_radix(10);
-                    let index = self.map_constants_arguments.get(&constant).unwrap();
-                    arguments.push(format!("&{}", circuit_constants(index.to_string())));
+                    if goldilocks{
+                        arguments.push(arg.values[0].to_str_radix(10));
+                    } else{
+                        let constant = arg.values[0].to_str_radix(10);
+                        let index = self.map_constants_arguments.get(&constant).unwrap();
+                        arguments.push(format!("&{}", circuit_constants(index.to_string())));
+                    }
                 } else{
                     // case array
                     // build the array of indexes
                     let mut arg_values = Vec::new();
                     for v in &arg.values{
-                        let constant = v.to_str_radix(10);
-                        let index = self.map_constants_arguments.get(&constant).unwrap();
-                        arg_values.push(format!("&{}", circuit_constants(index.to_string())));
+                        if goldilocks{
+                            arg_values.push(v.to_str_radix(10));
+                        } else{
+                            let constant = v.to_str_radix(10);
+                            let index = self.map_constants_arguments.get(&constant).unwrap();
+                            arg_values.push(format!("&{}", circuit_constants(index.to_string())));
+                        }
                     }
-                    run_body.push(format!("FrElement* arg_{}{:?} = {};",
-                        arg.name, arg.lengths, set_list_str(arg_values)
+                    let ty = if goldilocks {"uint64_t"} else {"FrElement*"};
+                    run_body.push(format!("{} arg_{}{:?} = {};",
+                        ty, arg.name, arg.lengths, set_list_str(arg_values)
                     ));
                     arguments.push(format!("arg_{}", arg.name));
 
