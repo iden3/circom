@@ -1,6 +1,6 @@
 # Release notes
 
-## December 17, 2026 circom 2.2.3
+## December 24, 2026 circom 2.3.0
 #### ⚠️ Important changes
 - **The default prime is now bls12381** (the order of the scalar field of the BLS12-381 curve) instead of bn128. Circuits compiled without the option --prime are now compiled for bls12381: to keep using bn128, the option --prime bn128 must be given explicitly. More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/getting-started/compilation-options.md).
 - **Compiling with bn128 produces a warning**, since its security is compromised.
