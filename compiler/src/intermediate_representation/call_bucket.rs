@@ -114,6 +114,21 @@ impl WriteWasm for CallBucket {
                 instructions.push(add32());
             }
             instructions.push(set_local(producer.get_call_lvar_tag()));
+            // The arguments are copied above the top of the stack, where the called
+            // function reserves its frame afterwards. The memory may end before:
+            // reserve the space of the arguments, which grows the memory if it is
+            // needed, and set the top of the stack back.
+            let args_size: usize = self.argument_types.iter().map(|t| match &t.size {
+                SizeOption::Single(value) => *value,
+                SizeOption::Multiple(_) => 0,
+            }).sum();
+            let args_bytes = var_start + args_size * 4 * producer.get_size_32_bits_in_memory();
+            instructions.push(set_constant(&args_bytes.to_string()));
+            instructions.push(call("$reserveStackFr"));
+            instructions.push(set_local(producer.get_store_aux_1_tag())); // the top of the stack before
+            instructions.push(set_constant("0"));
+            instructions.push(get_local(producer.get_store_aux_1_tag()));
+            instructions.push(store32(None));
             let mut count = 0;
             let mut i = 0;
             for p in &self.arguments {
