@@ -133,7 +133,8 @@ impl WriteWasm for CallBucket {
 			0
                     }
                 };
-                if arg_size > 1 {
+                // an argument of size 0 is copied by the loop below too (it copies nothing)
+                if arg_size != 1 {
                     instructions.push(set_local(producer.get_store_aux_1_tag()));
                 }
                 let mut instructions_arg = p.produce_wasm(producer);
