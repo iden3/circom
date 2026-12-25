@@ -160,6 +160,29 @@ impl WriteWasm for CreateCmpBucket {
                 instructions.push(add_end());
                 instructions.push(add_end());
             } else {
+                // stores the offset given by create in the subcomponent address and,
+                // as a component without inputs is run when it is created, runs it
+                let store_and_run = || {
+                    let mut instructions = vec![];
+                    if !self.has_inputs {
+                        instructions.push(tee_local(producer.get_temp_tag()));
+                        instructions.push(store32(None));
+                        instructions.push(get_local(producer.get_temp_tag()));
+                        instructions.push(call(&format!("${}_run", self.symbol)));
+                        instructions.push(tee_local(producer.get_merror_tag()));
+                        instructions.push(add_if());
+                        instructions.push(set_constant(&self.message_id.to_string()));
+                        instructions.push(set_constant(&self.line.to_string()));
+                        instructions.push(call("$buildBufferMessage"));
+                        instructions.push(call("$printErrorMessage"));
+                        instructions.push(get_local(producer.get_merror_tag()));
+                        instructions.push(add_return());
+                        instructions.push(add_end());
+                    } else {
+                        instructions.push(store32(None));
+                    }
+                    instructions
+                };
                 if self.defined_positions[0].0 != 0 {
                     instructions.push(get_local(producer.get_create_loop_sub_cmp_tag())); //sub_component address in component
                     let jump = 4*self.defined_positions[0].0;
@@ -171,7 +194,7 @@ impl WriteWasm for CreateCmpBucket {
                 instructions.push(get_local(producer.get_create_loop_offset_tag()));
                 //sub_component signal address start
                 instructions.push(call(&format!("${}_create", self.symbol)));
-                instructions.push(store32(None)); //store the offset given by create in the subcomponent address
+                instructions.append(&mut store_and_run());
                 //producer.get_create_loop_sub_cmp_tag() contains the position of last created subcomponent
                 //producer.get_create_loop_offset_tag() contains the offset of last created subcomponent
                 for i in 1..self.defined_positions.len() {
@@ -190,7 +213,7 @@ impl WriteWasm for CreateCmpBucket {
                     instructions.push(get_local(producer.get_create_loop_offset_tag()));
                     //sub_component signal address start
                     instructions.push(call(&format!("${}_create", self.symbol)));
-                    instructions.push(store32(None)); //store the offset given by create in the subcomponent addre
+                    instructions.append(&mut store_and_run());
                 }
             }
         }
