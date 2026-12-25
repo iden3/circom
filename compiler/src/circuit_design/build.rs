@@ -388,7 +388,7 @@ fn main_input_list(main: &TemplateInstance, buses: &FieldMap) -> InputList {
 		for i in &io.dimensions {
 		    elems *= i;
 		}
-		let size:usize = io.size/elems;
+		let size:usize = io.size.checked_div(elems).unwrap_or(0);
 		let accesses = get_accesses(0,&io.dimensions);
 		for (a,s) in &accesses {
 		    let prefix = format!("{}{}",io.name.clone(),a);
@@ -503,7 +503,8 @@ fn build_input_output_list(instance: &TemplateInstance, database: &TemplateDB) -
         for len in s.lengths(){
             total_array_size *= len;
         }
-        let individual_size = s.size() / total_array_size;
+        // an array of length 0 has no elements: there is no size to compute
+        let individual_size = s.size().checked_div(total_array_size).unwrap_or(0);
         if s.xtype() != Intermediate {
             let def = IODef {
                 code: TemplateDB::get_signal_id(database, &instance.template_name, s.name()),
@@ -608,7 +609,7 @@ fn get_info_buses(buses: &Vec<BusInstance>)->(usize, FieldMap){
             for len in &field_info.dimensions{
                 total_array_size *= len;
             }
-            let individual_size = field_info.size / total_array_size;
+            let individual_size = field_info.size.checked_div(total_array_size).unwrap_or(0);
             let data = FieldData{
                 offset: field_info.offset,
                 size: individual_size,

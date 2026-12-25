@@ -402,7 +402,7 @@ fn create_uniform_components(state: &mut State, triggers: &[Trigger], cluster: T
         lengths.reverse();
         for index in indexes {
             let length = lengths.pop().unwrap();
-            full_length /= length;
+            full_length = full_length.checked_div(length).unwrap_or(0);
             jump += (*index) * full_length;
         }
         jump
@@ -455,7 +455,7 @@ fn create_mixed_components(state: &mut State, triggers: &[Trigger], cluster: Tri
         lengths.reverse();
         for index in indexes {
             let length = lengths.pop().unwrap();
-            full_length /= length;
+            full_length = full_length.checked_div(length).unwrap_or(0);
             jump += (*index) * full_length;
         }
         jump
@@ -1155,7 +1155,10 @@ impl ProcessedSymbol {
                     let mut index = 0;
                     for possible_length in &mut possible_status.possible_lengths{
                         let aux_length = possible_length.pop();
-                        possible_status.possible_sizes[index] /= aux_length.unwrap();
+                        // an access to an array of length 0: it is never executed
+                        possible_status.possible_sizes[index] = possible_status.possible_sizes[index]
+                            .checked_div(aux_length.unwrap())
+                            .unwrap_or(0);
                         index += 1;
                     }
                     
@@ -1592,7 +1595,7 @@ fn compute_full_address(
     let index_stack = indexing_instructions_filter(indexed_with[0].clone(), state);
     for instruction in index_stack {
         let dimension_length = dimensions.pop().unwrap();
-        linear_length /= dimension_length;
+        linear_length = linear_length.checked_div(dimension_length).unwrap_or(0);
         let inst = ValueBucket {
             line: at.get_line(),
             message_id: at.get_message_id(),
@@ -1641,7 +1644,7 @@ fn compute_full_address(
         let index_stack = indexing_instructions_filter(indexed_with[index].clone(), state);
         for instruction in index_stack {
             let dimension_length = access.lengths.pop().unwrap();
-            linear_length /= dimension_length;
+            linear_length = linear_length.checked_div(dimension_length).unwrap_or(0);
             let inst = ValueBucket {
                 line: at.get_line(),
                 message_id: at.get_message_id(),
