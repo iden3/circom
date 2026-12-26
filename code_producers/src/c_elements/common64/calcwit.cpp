@@ -30,7 +30,7 @@ Circom_CalcWit::Circom_CalcWit (Circom_Circuit *aCircuit, uint maxTh) {
   for (int i = 0; i< inputSignalAssignedCounter; i++) {
     inputSignalAssigned[i] = false;
   }
-  signalValues = new u64[get_total_signal_no()];
+  signalValues = new u64[get_total_signal_no()]();
   signalValues[0] = 1;
   componentMemory = new Circom_Component[get_number_of_components()];
   // circuitConstants = circuit ->circuitConstants;

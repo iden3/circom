@@ -272,7 +272,17 @@ impl TemplateCodeInfo {
 	}
 	// if has no inputs should be runned
 	if self.number_of_inputs == 0 {
-	    let cmp_call_name = format!("{}_run", self.header);
+	    // the parallel version of the template only has the parallel run function.
+	    // It is called here in the thread of the father: as it decreases the
+	    // number of running threads when it ends, increase it before the call
+	    let cmp_call_name = if parallel {
+	        create_body.push(format!("{}->numThreadMutex.lock();", CIRCOM_CALC_WIT));
+	        create_body.push(format!("{}->numThread++;", CIRCOM_CALC_WIT));
+	        create_body.push(format!("{}->numThreadMutex.unlock();", CIRCOM_CALC_WIT));
+	        format!("{}_run_parallel", self.header)
+	    } else {
+	        format!("{}_run", self.header)
+	    };
 	    let cmp_call_arguments = vec![component_offset(), CIRCOM_CALC_WIT.to_string()]; 
 	    create_body.push(format!("{};",build_call(cmp_call_name, cmp_call_arguments)));
         }

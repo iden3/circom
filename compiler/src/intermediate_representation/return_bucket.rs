@@ -53,10 +53,19 @@ impl WriteWasm for ReturnBucket {
             let mut instructions_value = self.value.produce_wasm(producer);
             instructions.append(&mut instructions_value);
             instructions.push(call("$Fr_copy"));
-        } else {
+        } else if self.with_size > 1 {
             let mut instructions_value = self.value.produce_wasm(producer);
             instructions.append(&mut instructions_value); // value evaluation address
             instructions.push(set_local(producer.get_store_aux_2_tag())); // value evaluation temp address
+            // the destination may be larger than the returned array:
+            // do not copy more than the returned size
+            instructions.push(get_local(producer.get_result_size_tag()));
+            instructions.push(set_constant(&self.with_size.to_string()));
+            instructions.push(gt32_u());
+            instructions.push(add_if());
+            instructions.push(set_constant(&self.with_size.to_string()));
+            instructions.push(set_local(producer.get_result_size_tag()));
+            instructions.push(add_end());
             instructions.push(add_block());
             instructions.push(add_loop());
             instructions.push(get_local(producer.get_result_size_tag()));
@@ -110,7 +119,7 @@ impl WriteC for ReturnBucket {
                 vec![format!("&{}",FUNCTION_DESTINATION), format!("&{}",src), final_size]
             };
             instructions.push(format!("{};", build_call("Fr_copyn".to_string(), copy_arguments)));
-        } else {
+        } else if self.with_size == 1 {
             let copy_arguments = vec![FUNCTION_DESTINATION.to_string(), src];
             instructions.push(format!("{};", build_call("Fr_copy".to_string(), copy_arguments)));
         }

@@ -101,7 +101,7 @@ Circom_Circuit* loadCircuit(std::string const &datFileName) {
 	  defs[j].busId=*(pu32+1);	  
 	  pu32 += 2;
 	}
-	p.defs = (IOFieldDef*)calloc(10, sizeof(IOFieldDef));
+	p.defs = (IOFieldDef*)calloc(n > 0 ? n : 1, sizeof(IOFieldDef));
 	for (u32 j = 0; j < p.len; j++){
 	  p.defs[j] = defs[j];
 	}
@@ -277,9 +277,7 @@ void loadJson(Circom_CalcWit *ctx, std::string filename) {
   
   u64 nItems = j.size();
   // printf("Items : %llu\n",nItems);
-  if (nItems == 0){
-    ctx->tryRunCircuit();
-  }
+  u64 nValues = 0;
   for (json::iterator it = j.begin(); it != j.end(); ++it) {
     // std::cout << it.key() << " => " << it.value() << '\n';
     u64 h = fnv1a(it.key());
@@ -296,6 +294,7 @@ void loadJson(Circom_CalcWit *ctx, std::string filename) {
 	errStrStream << "Error loading signal " << it.key() << ": Too many values\n";
 	throw std::runtime_error(errStrStream.str() );
     }
+    nValues += v.size();
     for (uint i = 0; i<v.size(); i++){
       try {
 	// std::cout << it.key() << "," << i << " => " << Fr_element2str(&(v[i])) << '\n';
@@ -306,6 +305,11 @@ void loadJson(Circom_CalcWit *ctx, std::string filename) {
 	throw std::runtime_error(errStrStream.str() );
       }
     }
+  }
+  // the circuit is run when its last input value is set: if no value was set
+  // (no inputs, or only inputs of length 0) run it here
+  if (nValues == 0){
+    ctx->tryRunCircuit();
   }
 }
 
