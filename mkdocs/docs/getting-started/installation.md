@@ -91,7 +91,8 @@ OPTIONS:
     -o, --output <output>                    Path to the directory where the output will be written [default: .]
     -p, --prime <prime>                      To choose the prime number to use to generate the circuit. Receives the
                                              name of the curve (bn128, bls12377, bls12381, goldilocks, grumpkin, pallas,
-                                             secq256r1, vesta) [default: bn128]
+                                             secq256r1, vesta). Using bn128 produces a warning, since its security is
+                                             compromised [default: bls12381]
     -l <link_libraries>...                   Adds directory to library search path
         --O2round <simplification_rounds>    Maximum number of rounds of the simplification process
         --sanity_check <sanity_check>        Selects the level of sanity checks to be included in the witness generation

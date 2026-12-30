@@ -13,6 +13,7 @@ The arithmetic circuits built using `circom` operate on signals. Let us define o
 
 ```text  
 pragma circom 2.0.0;
+pragma prime generic;
   
 /*This circuit template checks that c is the multiplication of a and b.*/  
 
@@ -29,6 +30,8 @@ template Multiplier2 () {
 ```
 
 First, the `pragma` instruction is used to specify the compiler version. This is to ensure that the circuit is compatible with the compiler version indicated after the `pragma` instruction. Otherwise, the compiler will throw a warning. 
+
+The instruction `pragma prime generic;` indicates that the circuit is valid for every prime (see [the prime pragma](../../circom-language/pragma#prime-pragma)). Otherwise, the compiler will also throw a warning.
 
 Then, we use the reserved keyword `template` to define the shape of a new circuit, called `Multiplier2`.  Now, we have to define its [signals](../../circom-language/signals). Signals can be named with an identifier, e.g.,  `a, b, c.`  In this circuit, we have two input signals`a, b` and an output signal `c`.  Finally, we use `<==` to set that the value of `c` is the result of multiplying the values of `a` and `b`.  Equivalently, we could have also used the operator `==>`, e.g., `a * b ==> c`.
 

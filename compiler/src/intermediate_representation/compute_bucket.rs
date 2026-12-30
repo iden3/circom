@@ -146,7 +146,7 @@ impl WriteWasm for ComputeBucket {
         // in case it is a division first check that the divisor is not zero
         if producer.sanity_check_style >= 3{
             match &self.op{
-                OperatorType::Div | OperatorType::IntDiv =>{
+                OperatorType::Div | OperatorType::IntDiv | OperatorType::Mod => {
                     if producer.needs_comments() {
                         instructions.push(";; check divisor not zero".to_string());
 	                }
@@ -200,6 +200,46 @@ impl WriteWasm for ComputeBucket {
                 instructions.push(mul32());
             }
             OperatorType::ToAddress => {
+	        if producer.sanity_check_style >= 3{
+            	    if producer.needs_comments() {
+                        instructions.push(";; check conversion to int32".to_string());
+	            }
+		    //here we use $temp to keep the address in memory of the Fr to convert to 32 bit
+		    instructions.push(set_local(producer.get_temp_tag()));
+		    //address of the result for the Fr operations
+                    instructions.push(get_local(producer.get_expaux_tag()));
+                    let size = self.op_aux_no * producer.get_size_32_bits_in_memory() * 4;
+                    instructions.push(set_constant(&size.to_string()));
+                    instructions.push(add32());
+		    instructions.push(tee_local(producer.get_temp1_tag()));
+		    instructions.push(get_local(producer.get_temp_tag()));
+		    instructions.push(set_constant(&producer.get_min_int32_position().to_string()));
+		    instructions.push(call("$Fr_geq"));
+		    instructions.push(get_local(producer.get_temp1_tag()));
+		    instructions.push(call("$Fr_isTrue"));
+            	    instructions.push(eqz32());
+            	    instructions.push(add_if());
+                    instructions.push(set_constant(&self.message_id.to_string()));
+                    instructions.push(set_constant(&self.line.to_string()));
+                    instructions.push(call("$buildBufferMessage"));
+                    instructions.push(call("$printErrorMessage"));
+		    instructions.push(set_constant(&exception_code_toInt_fail().to_string()));
+            	    instructions.push(add_return());
+            	    instructions.push(add_end());
+		    //address of the result for the Fr operations
+		    instructions.push(get_local(producer.get_temp1_tag()));
+		    instructions.push(get_local(producer.get_temp_tag()));
+		    instructions.push(set_constant(&producer.get_max_int32_position().to_string()));
+		    instructions.push(call("$Fr_leq"));
+		    instructions.push(get_local(producer.get_temp1_tag()));
+		    instructions.push(call("$Fr_isTrue"));
+            	    instructions.push(eqz32());
+            	    instructions.push(add_if());
+		    instructions.push(set_constant(&exception_code_toInt_fail().to_string()));
+            	    instructions.push(add_return());
+            	    instructions.push(add_end());
+		    instructions.push(get_local(producer.get_temp_tag()));
+		}
                 instructions.push(call("$Fr_toInt"));
             }
             _ => {
@@ -391,7 +431,36 @@ impl WriteC for ComputeBucket {
                     result = format!("({} * {})", operands[0], operands[1]);
                 }
                 OperatorType::ToAddress => {
+                    // in case sanity_check_style >= 3 we need to check that the value is in the range of u32
+                    if producer.sanity_check_style >= 3 {
+                        compute_c.push(format!("{{"));
+                        let fr_check = "aux_check";
+
+                        compute_c.push(format!("FrElement {};", fr_check));
+
+
+                        let min_u32 = circuit_min_i32();
+                        let max_u32 = circuit_max_i32();
+
+                        let check_ge_0 = format!("Fr_geq(&{}, {}, &{});", fr_check, operands[0], min_u32);
+                        let res_ge_0 = format!("int ge_i32 = Fr_isTrue(&{});", fr_check);
+
+                        let check_le_32 = format!("Fr_leq(&{}, {}, &{});", fr_check, operands[0], max_u32);
+                        let res_le_32 = format!("int le_i32 = Fr_isTrue(&{});", fr_check);
+                        
+                        let if_condition: String = format!("if (!(ge_i32 * le_i32)) {};", build_out_of_bounds_message(self.line));     
+                        let assertion = format!("{};", build_call("assert".to_string(), vec!["ge_i32 * le_i32".to_string()]));
+                        compute_c.push(check_ge_0);
+                        compute_c.push(res_ge_0);
+                        compute_c.push(check_le_32);
+                        compute_c.push(res_le_32);
+
+                        compute_c.push(if_condition);
+                        compute_c.push(assertion);
+                        compute_c.push(format!("}}"));
+                    }
                     result = build_call("Fr_toInt".to_string(), operands);
+
                 }
                 
                 OperatorType::Eq(n) => {
@@ -440,7 +509,7 @@ impl WriteC for ComputeBucket {
                     
                 }
 
-                OperatorType::Div |  OperatorType::IntDiv  =>{
+                OperatorType::Div |  OperatorType::IntDiv | OperatorType::Mod =>{
                     if producer.sanity_check_style >= 3{
                         // ensure that it is a not zero division
                         compute_c.push(format!("{{"));

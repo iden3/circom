@@ -647,12 +647,12 @@ impl WriteC for CallBucket {
 					// must be last access
 					assert!(idxpos+1 == indexes.len());
 					for i in index_list.len()..dim {
-					    map_index = format!("{}*cur_def->lengths[{}]",
+					    map_index = format!("({})*cur_def->lengths[{}]",
 								map_index, (i-1).to_string());
 					} // after this we have multiplied by the remaining dimensions
 				    }
 				    // multiply the offset in the array (after multiplying by the missing dimensions) by the size of the elements
-				    map_prologue.push(format!("map_accesses_aux[{}] = {}*cur_def->size;", idxpos.to_string(), map_index));
+				    map_prologue.push(format!("map_accesses_aux[{}] = ({})*cur_def->size;", idxpos.to_string(), map_index));
 				    map_prologue.push(format!("}}"));
 				} else if let AccessType::Qualified(field_no) = &indexes[idxpos] {
 				    map_prologue.push(format!("cur_def = &({}->{}[cur_def->busId].defs[{}]);",
@@ -800,7 +800,7 @@ impl WriteC for CallBucket {
                     };
                     if let StatusInput::Unknown = status {
                         assert!(needs_decrement);
-                        let sub_cmp_counter_decrease_andcheck = format!("!({})",sub_cmp_counter_decrease);
+                        let sub_cmp_counter_decrease_andcheck = format!("{} &&!({})",sub_cmp_counter, sub_cmp_counter_decrease);
                         let if_condition = vec![sub_cmp_counter_decrease_andcheck];
                         prologue.push("// run sub component if needed".to_string());
                         let else_instructions = vec![];
@@ -861,7 +861,7 @@ impl WriteC for CallBucket {
                         },
                         StatusInput::Unknown =>{
                             assert!(needs_decrement);
-                            let sub_cmp_counter_decrease_andcheck = format!("!({})",sub_cmp_counter_decrease);
+                        let sub_cmp_counter_decrease_andcheck = format!("{} &&!({})",sub_cmp_counter, sub_cmp_counter_decrease);
                             let if_condition = vec![sub_cmp_counter_decrease_andcheck];
                             prologue.push("// run sub component if needed".to_string());
                             let else_instructions = vec![];
@@ -908,7 +908,7 @@ impl WriteC for CallBucket {
                         },
                         StatusInput::Unknown =>{
                             assert!(needs_decrement);
-                            let sub_cmp_counter_decrease_andcheck = format!("!({})",sub_cmp_counter_decrease);
+                        let sub_cmp_counter_decrease_andcheck = format!("{} &&!({})",sub_cmp_counter, sub_cmp_counter_decrease);
                             let if_condition = vec![sub_cmp_counter_decrease_andcheck];
                             prologue.push("// run sub component if needed".to_string());
                             let else_instructions = vec![];

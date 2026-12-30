@@ -1,16 +1,29 @@
 # Release notes
 
-## October 20, 2026 circom 2.2.4
+## December 24, 2026 circom 2.3.0
+#### ⚠️ Important changes
+- **The default prime is now bls12381** (the order of the scalar field of the BLS12-381 curve) instead of bn128. Circuits compiled without the option --prime are now compiled for bls12381: to keep using bn128, the option --prime bn128 must be given explicitly. More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/getting-started/compilation-options.md).
+- **Compiling with bn128 produces a warning**, since its security is compromised.
+
 #### Extensions
+- A new pragma is added: pragma prime, to declare the primes for which the templates and functions of a file are valid (pragma prime generic; or a list of primes, like pragma prime bn128, bls12381;). More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/circom-language/pragma.md#prime-pragma).
 - A new level 3 is added to the option —sanity_check: in addition to the checks of level 2, it introduces out of bounds checks (including negative indexes) in every array read/write and division by zero checks (operators / and \\) in the produced wasm and C++ witness generation code. More information [here](https://github.com/iden3/circom/blob/master/mkdocs/docs/getting-started/compilation-options.md).
 
 #### Improvements
+- Updating the documentation and the getting started tutorial to the new default prime.
 - Improving documentation.
+- Adding an analysis that detects infinite loops in template calls (a template that, directly or indirectly, instantiates itself with same parameters) and reports an error.
+- Returning an error message instead of panicking when computing a modulo by zero (% 0) during constraint generation.
+- Improving the error message when the pragma version is too big.
 
 #### Fixed bugs
 - Fixing issues in the produced C++ witness generation code for assignments of size 0.
 - Fixing minor panic by detecting whether the expression of the main component contains tuples or anonymous component calls.
 - Fixing minor panic in the analysis of variable renaming: signal, bus and component names must be unique after executing the template (only variables can be redeclared in different blocks).
+- Better handling of inline switches (`cond ? a : b`) in the produced witness generation code and other edge cases.
+- Improving the computed values analysis: expressions inside loops with unknown conditions are no longer considered as computed  and other minor edge cases.
+- Handling more precisely while loops inside if statements during constraint generation.
+- Shifts (<< and >>) by an amount greater than or equal to the bit size of the prime now directly return 0 during constraint generation, instead of computing huge powers of 2.
 
 
 ## October 24, 2025 circom 2.2.3

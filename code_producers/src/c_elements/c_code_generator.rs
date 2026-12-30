@@ -35,12 +35,24 @@ const G_TEMPLATE_INSTANCE_FUNCTIONS: &str = "listOfTemplateInstanceFunctions"; /
 const G_TEMPLATE_MESSAGES: &str = "listOfTemplateMessages"; // type string[T]
 
 // Local to functions
+// Local arrays (expaux, lvar, lvarcall) with more elements than this are allocated on the heap
+// instead of the stack: their size depends on the circuit, and a large one would overflow the
+// stack of the thread that computes the witness.
+const MAX_STACK_LOCAL_ARRAY: usize = 1024;
+fn declare_local_array(element_type: &str, name: &str, size: usize) -> CInstruction {
+    if size <= MAX_STACK_LOCAL_ARRAY {
+        format!("{} {}[{}]", element_type, name, size)
+    } else {
+        format!("std::vector<{0}> {1}_heap({2}); {0}* {1} = {1}_heap.data()", element_type, name, size)
+    }
+}
+
 pub const L_INTERMEDIATE_COMPUTATIONS_STACK: &str = "expaux"; // type PFrElements[]
 pub fn declare_expaux(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_FR_ELEMENT, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
+    declare_local_array(T_FR_ELEMENT, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
 }
 pub fn declare_64bit_expaux(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_U64, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
+    declare_local_array(T_U64, L_INTERMEDIATE_COMPUTATIONS_STACK, size)
 }
 pub fn expaux(at: CInstruction) -> CInstruction {
     format!("{}[{}]", L_INTERMEDIATE_COMPUTATIONS_STACK, at)
@@ -51,18 +63,18 @@ pub fn store_expaux(at: CInstruction, value: CInstruction) -> CInstruction {
 
 pub const L_VAR_FUNC_CALL_STORAGE: &str = "lvarcall"; // type PFrElements[]
 pub fn declare_lvar_func_call(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_FR_ELEMENT, L_VAR_FUNC_CALL_STORAGE, size)
+    declare_local_array(T_FR_ELEMENT, L_VAR_FUNC_CALL_STORAGE, size)
 }
 pub fn declare_64bit_lvar_func_call(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_U64, L_VAR_FUNC_CALL_STORAGE, size)
+    declare_local_array(T_U64, L_VAR_FUNC_CALL_STORAGE, size)
 }
 
 pub const L_VAR_STORAGE: &str = "lvar"; // type PFrElements[]
 pub fn declare_lvar(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_FR_ELEMENT, L_VAR_STORAGE, size)
+    declare_local_array(T_FR_ELEMENT, L_VAR_STORAGE, size)
 }
 pub fn declare_64bit_lvar(size: usize) -> CInstruction {
-    format!("{} {}[{}]", T_U64, L_VAR_STORAGE, size)
+    declare_local_array(T_U64, L_VAR_STORAGE, size)
 }
 pub fn declare_lvar_pointer() -> CInstruction {
     format!("{}* {}", T_FR_ELEMENT, L_VAR_STORAGE)
@@ -135,7 +147,7 @@ pub fn component_offset() -> CInstruction {
 
 pub const COMPONENT_NAME: &str = "componentName";
 pub fn declare_component_name() -> CInstruction {
-    format!("std::string {}", COMPONENT_NAME)
+    format!("const std::string& {}", COMPONENT_NAME)
 }
 pub fn component_name() -> CInstruction {
     COMPONENT_NAME.to_string()
@@ -184,13 +196,13 @@ pub fn my_signal_start() -> CInstruction {
 pub const MY_TEMPLATE_NAME: &str = "myTemplateName";
 pub fn declare_my_template_name() -> CInstruction {
     format!(
-        "std::string {} = {}->componentMemory[{}].templateName",
+        "const std::string& {} = {}->componentMemory[{}].templateName",
         MY_TEMPLATE_NAME, CIRCOM_CALC_WIT, CTX_INDEX
     )
 }
 pub fn declare_my_template_name_function(name: &String) -> CInstruction {
     format!(
-        "std::string {} = \"{}\"",
+        "const char* {} = \"{}\"",
         MY_TEMPLATE_NAME, name.to_string()
     )
 }
@@ -202,7 +214,7 @@ pub fn my_template_name() -> CInstruction {
 pub const MY_COMPONENT_NAME: &str = "myComponentName";
 pub fn declare_my_component_name() -> CInstruction {
     format!(
-        "std::string {} = {}->componentMemory[{}].componentName",
+        "const std::string& {} = {}->componentMemory[{}].componentName",
         MY_COMPONENT_NAME, CIRCOM_CALC_WIT, CTX_INDEX
     )
 }
@@ -333,6 +345,28 @@ pub fn my_subcomponents_parallel() -> CInstruction {
     format!("{}", MY_SUBCOMPONENTS_PARALLEL)
 }
 
+pub const CONSTANT_MAX_I32: &str = "max_size_i32";
+pub fn declare_constant_max_i32() -> CInstruction {
+    format!(
+        "FrElement {} = {}->{}",
+        CONSTANT_MAX_I32, CIRCOM_CALC_WIT, CONSTANT_MAX_I32
+    )
+}
+pub fn circuit_max_i32() -> CInstruction {
+    format!("{}->{}", CIRCOM_CALC_WIT, CONSTANT_MAX_I32)
+}
+
+pub const CONSTANT_MIN_I32: &str = "min_size_i32";
+pub fn declare_constant_min_i32() -> CInstruction {
+    format!(
+        "FrElement {} = {}->{}",
+        CONSTANT_MIN_I32, CIRCOM_CALC_WIT, CONSTANT_MIN_I32
+    )
+}
+pub fn circuit_min_i32() -> CInstruction {
+    format!("{}->{}", CIRCOM_CALC_WIT, CONSTANT_MIN_I32)
+}
+
 pub const CIRCUIT_CONSTANTS: &str = "circuitConstants";
 pub fn declare_circuit_constants() -> CInstruction {
     format!("FrElement* {} = {}->{}", CIRCUIT_CONSTANTS, CIRCOM_CALC_WIT, CIRCUIT_CONSTANTS)
@@ -343,6 +377,7 @@ pub fn circuit_constants(at: CInstruction) -> CInstruction {
 pub fn store_circuit_constants(at: CInstruction, value: CInstruction) -> CInstruction {
     format!("{} = {}", circuit_constants(at), value)
 }
+
 pub const FREE_IN_COMPONENT_MEM_MUTEX: &str = "freePositionInComponentMemoryMutex"; // type u32
 pub const FREE_IN_COMPONENT_MEM: &str = "freePositionInComponentMemory"; // type u32
 pub fn declare_free_position_in_component_memory() -> CInstruction {
@@ -932,18 +967,30 @@ pub fn generate_function_release_memory_component() -> Vec<String>{
     let mut instructions = vec![];
     instructions.push("void release_memory_component(Circom_CalcWit* ctx, uint pos) {{\n".to_string());
     instructions.push("if (pos != 0){{\n".to_string());
-    instructions.push("if(ctx->componentMemory[pos].subcomponents)".to_string());
+    instructions.push("if(ctx->componentMemory[pos].subcomponents) {".to_string());
     instructions.push("delete []ctx->componentMemory[pos].subcomponents;\n".to_string());
-    instructions.push("if(ctx->componentMemory[pos].subcomponentsParallel)".to_string());
+    instructions.push("ctx->componentMemory[pos].subcomponents = NULL;\n".to_string());
+    instructions.push("}\n".to_string());
+    instructions.push("if(ctx->componentMemory[pos].subcomponentsParallel) {".to_string());
     instructions.push("delete []ctx->componentMemory[pos].subcomponentsParallel;\n".to_string());
-    instructions.push("if(ctx->componentMemory[pos].outputIsSet)".to_string());
+    instructions.push("ctx->componentMemory[pos].subcomponentsParallel = NULL;\n".to_string());
+    instructions.push("}\n".to_string());
+    instructions.push("if(ctx->componentMemory[pos].outputIsSet) {".to_string());
     instructions.push("delete []ctx->componentMemory[pos].outputIsSet;\n".to_string());
-    instructions.push("if(ctx->componentMemory[pos].mutexes)".to_string());
+    instructions.push("ctx->componentMemory[pos].outputIsSet = NULL;\n".to_string());
+    instructions.push("}\n".to_string());
+    instructions.push("if(ctx->componentMemory[pos].mutexes) {".to_string());
     instructions.push("delete []ctx->componentMemory[pos].mutexes;\n".to_string());
-    instructions.push("if(ctx->componentMemory[pos].cvs)".to_string());
+    instructions.push("ctx->componentMemory[pos].mutexes = NULL;\n".to_string());
+    instructions.push("}\n".to_string());
+    instructions.push("if(ctx->componentMemory[pos].cvs) {".to_string());
     instructions.push("delete []ctx->componentMemory[pos].cvs;\n".to_string());
-    instructions.push("if(ctx->componentMemory[pos].sbct)".to_string());
+    instructions.push("ctx->componentMemory[pos].cvs = NULL;\n".to_string());
+    instructions.push("}\n".to_string());
+    instructions.push("if(ctx->componentMemory[pos].sbct) {".to_string());
     instructions.push("delete []ctx->componentMemory[pos].sbct;\n".to_string());
+    instructions.push("ctx->componentMemory[pos].sbct = NULL;\n".to_string());
+    instructions.push("}\n".to_string());
     instructions.push("}}\n\n".to_string());
     instructions.push("}}\n\n".to_string());
     instructions

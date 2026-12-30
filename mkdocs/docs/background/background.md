@@ -52,6 +52,8 @@ p = 2188824287183927522224640574525727508854836440041603434369820418657580849561
 ```
 and the goldilocks prime `18446744069414584321`, originally used in [Plonky2](https://github.com/mir-protocol/plonky2).
 
+👉 The default prime of circom is the order of the scalar field of BLS12-381. The prime of BN254 can still be selected with the option `--prime bn128`, but the compiler then produces a warning, since the security of this curve is compromised.
+
 In the figure below, we have defined an `F_7`-arithmetic circuit that performs the operation: `out = a*b + c`. The circuit has 5 signals: the signals `a`, `b` and `c` are input signals, `d` is an intermediate signal and the`out` signal is the output of the circuit.
 
 ![](https://gblobscdn.gitbook.com/assets%2F-MDt-cjMfCLyy351MraT%2F-MHR5icu-Jxuas-UC7DY%2F-MHR60RuAQK6qNzhOPgE%2Foutput.jpg?alt=media&token=39d3d332-cac5-4546-ab43-9f489241ae50)

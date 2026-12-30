@@ -477,6 +477,25 @@ impl WriteC for StoreBucket {
         let mut src_index_ref = "".to_string();
 	    let mut aux_dest_index = "".to_string();
 
+
+
+    // Check that the access does not generate an out of bounds exception.
+    if producer.sanity_check_style >= 3{
+        for ob_check in &self.checks{
+            prologue.push(format!("{{"));
+            let (mut index_prologue, index) = ob_check.access.produce_c(producer, parallel);
+            prologue.append(&mut index_prologue);
+            prologue.push(format!("int index = {};", index));
+            let check = format!("index >=0 && index < {}", ob_check.size);         
+            let if_condition = format!("if (!({})) {};", check, build_out_of_bounds_message(self.line));    
+            let assertion = format!("{};", build_call("assert".to_string(), vec![check]));
+            prologue.push(if_condition);
+            prologue.push(assertion);
+            prologue.push(format!("}}"));
+        }
+
+    }
+
 	//prologue.push(format!("// store bucket. Line {}", self.line)); //.to_string()
 
         if let AddressType::SubcmpSignal { cmp_address, .. } = &self.dest_address_type {
@@ -571,12 +590,12 @@ impl WriteC for StoreBucket {
 				// must be last access
 				assert!(idxpos+1 == indexes.len());
 				for i in index_list.len()..dim {
-				    map_index = format!("{}*cur_def->lengths[{}]",
+				    map_index = format!("({})*cur_def->lengths[{}]",
 							map_index, (i-1).to_string());
 				} // after this we have multiplied by the remaining dimensions
 			    }
 			    // multiply the offset in the array (after multiplying by the missing dimensions) by the size of the elements
-		            map_prologue.push(format!("map_accesses_aux[{}] = {}*cur_def->size;", idxpos.to_string(), map_index));
+		            map_prologue.push(format!("map_accesses_aux[{}] = ({})*cur_def->size;", idxpos.to_string(), map_index));
 			    map_prologue.push(format!("}}"));
 			} else if let AccessType::Qualified(field_no) = &indexes[idxpos] {
 			    map_prologue.push(format!("cur_def = &({}->{}[cur_def->busId].defs[{}]);",
@@ -600,22 +619,6 @@ impl WriteC for StoreBucket {
 	    };
 	prologue.append(&mut dest_prologue);
 
-    // Check that the access does not generate an out of bounds exception.
-    if producer.sanity_check_style >= 3{
-        for ob_check in &self.checks{
-            prologue.push(format!("{{"));
-            let (mut index_prologue, index) = ob_check.access.produce_c(producer, parallel);
-            prologue.append(&mut index_prologue);
-            prologue.push(format!("int index = {};", index));
-            let check = format!("index >=0 && index < {}", ob_check.size);         
-            let if_condition = format!("if (!({})) {};", check, build_out_of_bounds_message(self.line));    
-            let assertion = format!("{};", build_call("assert".to_string(), vec![check]));
-            prologue.push(if_condition);
-            prologue.push(assertion);
-            prologue.push(format!("}}"));
-        }
-
-    }
 
         // Build dest
         let dest = match &self.dest_address_type {
@@ -652,6 +655,8 @@ impl WriteC for StoreBucket {
 		    aux_dest_index = dest_index.clone();
 	    }
 	}
+
+
         // store src in dest
         let mut aux_dest = "".to_string();
         if producer.prime_str != "goldilocks" {
@@ -701,6 +706,11 @@ impl WriteC for StoreBucket {
 		        prologue.push(format!("}}")); // add a close for block 1 (as it's opened
 		    }
 	        }
+        } else {
+            // case size 0
+            if parallel.unwrap() && self.dest_is_output {
+                prologue.push(format!("}}")); // add a close for block 1 (as it's opened)
+            }
         }
         
         if producer.prime_str != "goldilocks" {
@@ -769,7 +779,8 @@ impl WriteC for StoreBucket {
 
                 if let StatusInput::Unknown = status {
                     assert!(needs_decrement);
-                    let sub_cmp_counter_decrease_andcheck = format!("!({})",sub_cmp_counter_decrease);
+                    
+                    let sub_cmp_counter_decrease_andcheck = format!("{} &&!({})",sub_cmp_counter, sub_cmp_counter_decrease);
                     let if_condition = vec![sub_cmp_counter_decrease_andcheck];
                     prologue.push("// run sub component if needed".to_string());
                     let else_instructions = vec![];
@@ -830,7 +841,7 @@ impl WriteC for StoreBucket {
                     },
                     StatusInput::Unknown =>{
                         assert!(needs_decrement);
-                        let sub_cmp_counter_decrease_andcheck = format!("!({})",sub_cmp_counter_decrease);
+                        let sub_cmp_counter_decrease_andcheck = format!("{} &&!({})",sub_cmp_counter, sub_cmp_counter_decrease);
                         let if_condition = vec![sub_cmp_counter_decrease_andcheck];
                         prologue.push("// run sub component if needed".to_string());
                         let else_instructions = vec![];
@@ -876,7 +887,7 @@ impl WriteC for StoreBucket {
                         }
                     },
                     StatusInput::Unknown =>{
-                        let sub_cmp_counter_decrease_andcheck = format!("!({})",sub_cmp_counter_decrease);
+                        let sub_cmp_counter_decrease_andcheck = format!("{} &&!({})",sub_cmp_counter, sub_cmp_counter_decrease);
                         let if_condition = vec![sub_cmp_counter_decrease_andcheck];
                         prologue.push("// run sub component if needed".to_string());
                         let else_instructions = vec![];

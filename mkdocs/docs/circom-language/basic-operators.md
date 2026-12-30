@@ -8,9 +8,11 @@ Expressions can be built using the next operators, but the conditional operator 
 
 ## Field Elements
 
-A field element is a value in the domain of Z/pZ, where p is the prime number set by default to 
+A field element is a value in the domain of Z/pZ, where p is the prime number set by default to the order of the scalar field of the BLS12-381 curve:
 
-`p = 21888242871839275222246405745257275088548364400416034343698204186575808495617.`
+`p = 52435875175126190479447740508185965837690552500527637822603658699938581184513.`
+
+Another prime can be selected with the option `--prime` (see [compilation options](../../getting-started/compilation-options)).
 
 As such, field elements are operated in arithmetic modulo p.
 

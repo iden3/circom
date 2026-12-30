@@ -20,6 +20,7 @@ use super::environment_utils::{
 use std::cmp;
 use program_structure::wire_data::WireType;
 use crate::{assignment_utils::*, environment_utils::slice_types::AssignmentState};
+use crate::execution_data::type_definitions::ParameterContext;
 
 use crate::environment_utils::slice_types::BusTagInfo;
 use program_structure::constants::UsefulConstants;
@@ -31,7 +32,7 @@ use super::execution_data::type_definitions::{AccessingInformationBus, Accessing
 use super::{
     ast::*, ArithmeticError, FileID, ProgramArchive, Report, ReportCode, ReportCollection
 };
-use circom_algebra::num_bigint::BigInt;
+use circom_algebra::{algebra::ArithmeticExpression::NonQuadratic, num_bigint::BigInt};
 use std::collections::{HashMap, BTreeMap};
 use crate::FlagsExecution;
 type AExpr = ArithmeticExpressionGen<String>;
@@ -56,6 +57,8 @@ struct RuntimeInformation {
     pub environment: ExecutionEnvironment,
     pub exec_program: ExecutedProgram,
     pub anonymous_components: AnonymousComponentsInfo,
+    pub executed_templates_trace: Vec<(String, ParameterContext, HashMap<String, TagWire>)>,
+    pub inside_unknown_loop: bool,
 }
 impl RuntimeInformation {
     pub fn new(current_file: FileID, id_max: usize, prime: &String) -> RuntimeInformation {
@@ -72,6 +75,8 @@ impl RuntimeInformation {
             anonymous_components: AnonymousComponentsInfo::new(),
             conditions_state: Vec::new(),
             unknown_counter: 0,
+            inside_unknown_loop: false,
+            executed_templates_trace: Vec::new(),
         }
     }
 }
@@ -154,7 +159,8 @@ enum ExecutionError {
     NonValidTagAssignment,
     FalseAssert,
     ArraySizeTooBig,
-    RepeatedDeclaration
+    RepeatedDeclaration,
+    LoopTemplatesCalls
 }
 
 enum ExecutionWarning {
@@ -176,7 +182,7 @@ pub fn constraint_execution(
     runtime_information.public_inputs = program_archive.get_public_inputs_main_component().clone();
     
     let folded_value_result = 
-        if let Call { id, args, .. } = &program_archive.get_main_expression() {
+        if let Call { meta, id, args, .. } = &program_archive.get_main_expression() {
             let mut arg_values = Vec::new();
             for arg_expression in args.iter() {
                 let f_arg = execute_expression(arg_expression, program_archive, &mut runtime_information, flags);
@@ -184,6 +190,7 @@ pub fn constraint_execution(
                 // improve
             }
             execute_template_call_complete(
+                meta,
                 id,
                 arg_values,
                 HashMap::new(),
@@ -696,10 +703,11 @@ fn execute_statement(
         }
         While { cond, stmt, .. } => {
             // We update the conditions state of the execution
-            runtime.conditions_state.push((runtime.unknown_counter, true));
-            runtime.unknown_counter+=1;
-            loop {
+            //runtime.conditions_state.push((runtime.unknown_counter, true));
+            //runtime.unknown_counter+=1;
+            let prev_loop = runtime.inside_unknown_loop;
 
+            let returned = loop {
                 let (returned, can_simplify, condition_result) = execute_conditional_statement(
                     cond,
                     stmt,
@@ -709,10 +717,12 @@ fn execute_statement(
                     actual_node,
                     flags
                 )?;
+
                 can_be_simplified &= can_simplify;
                 if returned.is_some() {
                     break returned;
                 } else if condition_result.is_none() {
+                    runtime.inside_unknown_loop = true;
                     let (returned, _, _) = execute_conditional_statement(
                         cond,
                         stmt,
@@ -722,13 +732,19 @@ fn execute_statement(
                         actual_node,
                         flags
                     )?;
+                    runtime.inside_unknown_loop = prev_loop;
                     break returned;
                 } else if !condition_result.unwrap() {
                     break returned;
                 }
-                // We remove the last conditions_state added
-                runtime.conditions_state.pop();
-            }
+                
+
+            };
+
+            // We remove the last conditions_state added
+            //runtime.inside_unknown_loop = prev_loop;
+            //runtime.conditions_state.pop();
+            returned
         },
         Block { stmts, .. } => {
             ExecutionEnvironment::add_variable_block(&mut runtime.environment);
@@ -1247,9 +1263,14 @@ fn execute_expression(
                     execute_expression(if_false, program_archive, runtime, flags)?
                 }
             } else {
+                // Just to ensure that all variables are not in computed and to detect errors
+                execute_expression(if_true, program_archive, runtime, flags)?;
+                execute_expression(if_false, program_archive, runtime, flags)?;
                 let arithmetic_slice = Option::Some(AExpressionSlice::new(&AExpr::NonQuadratic));
                 FoldedValue { arithmetic_slice, ..FoldedValue::default() }
             }
+            
+
         }
         Call { id, args, meta, .. } => {
             let (value, can_simplify) = execute_call(id,meta, args, program_archive, runtime, flags)?;
@@ -1272,10 +1293,10 @@ fn execute_expression(
     let expr_id = expr.get_meta().elem_id;
     let res_p = res.arithmetic_slice.clone();
     if let Some(slice) = res_p {
-        if slice.is_single() && can_be_simplified{
+        if slice.is_single() && can_be_simplified && !runtime.inside_unknown_loop{
             let value = AExpressionSlice::unwrap_to_single(slice);
             Analysis::computed(&mut runtime.analysis, expr_id, value);
-        }
+        } 
     }
     Result::Ok(res)
 }
@@ -1320,7 +1341,9 @@ fn execute_call(
 
         let new_file_id = program_archive.get_function_data(id).get_file_id();
         let previous_id = std::mem::replace(&mut runtime.current_file, new_file_id);
+        let previous_inside_unknown_loop = runtime.inside_unknown_loop;
 
+        runtime.inside_unknown_loop = false;
         runtime.call_trace.push(id.clone());
         let folded_result = execute_function_call(id, program_archive, runtime, flags)?;
 
@@ -1328,6 +1351,7 @@ fn execute_call(
         runtime.current_file = previous_id;
         runtime.block_type = previous_block_type;
         runtime.anonymous_components = previous_anonymous_components;
+        runtime.inside_unknown_loop = previous_inside_unknown_loop;
         runtime.call_trace.pop();
         Ok(folded_result)
     } else { // in this case we preexecute and check if it needs tags
@@ -1337,6 +1361,7 @@ fn execute_call(
 }
 
 fn execute_template_call_complete(
+    meta: &Meta,
     id: &String,
     arg_values: Vec<AExpressionSlice>,
     tags: HashMap<String, TagWire>,
@@ -1352,14 +1377,18 @@ fn execute_template_call_complete(
 
         let new_file_id = program_archive.get_template_data(id).get_file_id();
         let previous_id = std::mem::replace(&mut runtime.current_file, new_file_id);
-
+        let previoys_inside_unknown_loop = runtime.inside_unknown_loop;
+    
         runtime.call_trace.push(id.clone());
-        let folded_result = execute_template_call(id, arg_values, tags, program_archive, runtime, flags)?;
+        runtime.inside_unknown_loop = false;
+        
+        let folded_result = execute_template_call(meta, id, arg_values, tags, program_archive, runtime, flags)?;
 
         runtime.environment = previous_environment;
         runtime.current_file = previous_id;
         runtime.block_type = previous_block_type;
         runtime.anonymous_components = previous_anonymous_components;
+        runtime.inside_unknown_loop = previoys_inside_unknown_loop;
         runtime.call_trace.pop();
         Ok(folded_result)
     } else { 
@@ -1833,6 +1862,7 @@ fn perform_assign(
                 let pretemplate_info = runtime.exec_program.get_prenode_value(prenode_pointer).unwrap();
                 let inputs_tags = component.inputs_tags.clone();
                 let result = execute_template_call_complete(
+                    meta,
                     pretemplate_info.template_name(),
                     pretemplate_info.parameter_instances().clone(),
                     inputs_tags,
@@ -2074,6 +2104,7 @@ fn perform_assign(
                     let inputs_tags = component.inputs_tags.clone();
     
                     let folded_result = execute_template_call_complete(
+                        meta,
                         pretemplate_info.template_name(),
                         pretemplate_info.parameter_instances().clone(),
                         inputs_tags,
@@ -2648,7 +2679,7 @@ fn execute_conditional_statement(
     flags: FlagsExecution,
 ) -> Result<(Option<FoldedValue>, bool, Option<bool>), ()> {
     let f_cond = execute_expression(condition, program_archive, runtime, flags)?;
-    let ae_cond = safe_unwrap_to_single_arithmetic_expression(f_cond, line!());
+    let ae_cond: ArithmeticExpressionGen<String> = safe_unwrap_to_single_arithmetic_expression(f_cond, line!());
     let possible_cond_bool_value =
         AExpr::get_boolean_equivalence(&ae_cond, runtime.constants.get_p());
     if let Some(cond_bool_value) = possible_cond_bool_value {
@@ -3388,6 +3419,7 @@ fn execute_function_call(
 
 
 fn execute_template_call(
+    meta: &Meta,
     id: &str,
     parameter_values: Vec<AExpressionSlice>,
     tag_values: HashMap<String, TagWire>,
@@ -3395,6 +3427,7 @@ fn execute_template_call(
     runtime: &mut RuntimeInformation,
     flags: FlagsExecution
 ) -> Result<FoldedValue, ()> {
+
     debug_assert!(runtime.block_type == BlockType::Known);
     let is_main = std::mem::replace(&mut runtime.public_inputs, vec![]);
     let is_parallel = program_archive.get_template_data(id).is_parallel();
@@ -3423,13 +3456,31 @@ fn execute_template_call(
             }
             not_empty_name = true;
         }
+        
     }
 
     if not_empty_name  {
         instantiation_name.pop();
     }
     instantiation_name.push(')');
-    let existent_node = runtime.exec_program.identify_node(id, &args_to_values, &tag_values);
+
+    let info_template = (id.to_string(), args_to_values, tag_values);
+
+
+    // Check if the node is already in the execution trace
+    if runtime.executed_templates_trace.contains(&info_template) {
+            let err: Result<(), ExecutionError> = Result::Err(ExecutionError::LoopTemplatesCalls);
+            treat_result_with_execution_error(
+                err,
+                meta,
+                &mut runtime.runtime_errors,
+                &runtime.call_trace,
+            )?;
+        
+    }
+    runtime.executed_templates_trace.push(info_template.clone());
+
+    let existent_node = runtime.exec_program.identify_node(id, &info_template.1, &info_template.2);
     let node_pointer = if let Option::Some(pointer) = existent_node {
         pointer
     } else {
@@ -3439,9 +3490,9 @@ fn execute_template_call(
         let mut node_wrap = Option::Some(ExecutedTemplate::new(
             is_main,
             id.to_string(),
-            instantiation_name,
-            args_to_values,
-            tag_values,
+            instantiation_name.clone(),
+            info_template.1,
+            info_template.2,
             code,
             is_parallel,
             is_custom_gate,
@@ -3491,6 +3542,10 @@ fn execute_template_call(
         let node_pointer = runtime.exec_program.add_node_to_scheme(new_node, analysis);
         node_pointer
     };
+
+    // Remove the node from the execution trace
+    runtime.executed_templates_trace.pop();
+
     Result::Ok(FoldedValue { node_pointer: Option::Some(node_pointer), is_parallel: Option::Some(false), ..FoldedValue::default() })
 }
 
@@ -4316,6 +4371,10 @@ fn treat_result_with_execution_error<C>(
                 ),
                 RepeatedDeclaration => Report::error(
                     "The signal and component names must be unique after executing the template. Only variables can be redefined in different blocks".to_string(),
+                    ReportCode::RuntimeError,
+                ),
+                LoopTemplatesCalls => Report::error(
+                    "Found loop in template calls. The template calls must be acyclic.".to_string(),
                     ReportCode::RuntimeError,
                 ),
             };

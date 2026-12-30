@@ -390,7 +390,7 @@ mod input_processing {
                     }
                }
                
-            false => Ok(String::from("bn128")),
+            false => Ok(String::from("bls12381")),
         }
     }
 
@@ -577,9 +577,9 @@ mod input_processing {
                     .short("prime")
                     .long("prime")
                     .takes_value(true)
-                    .default_value("bn128")
+                    .default_value("bls12381")
                     .display_order(300)
-                    .help("To choose the prime number to use to generate the circuit. Receives the name of the curve (bn128, bls12377, bls12381, goldilocks, grumpkin, pallas, secq256r1, vesta)"),
+                    .help("To choose the prime number to use to generate the circuit. Receives the name of the curve (bn128, bls12377, bls12381, goldilocks, grumpkin, pallas, secq256r1, vesta). Using bn128 produces a warning, since its security is compromised"),
             )
             .get_matches()
     }

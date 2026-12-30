@@ -499,12 +499,17 @@ fn build_input_output_list(instance: &TemplateInstance, database: &TemplateDB) -
     use program_structure::ast::SignalType::*;
     let mut io_list = vec![];
     for s in &instance.wires {
-        let mut total_array_size = 1;
-        for len in s.lengths(){
-            total_array_size *= len;
-        }
-        let individual_size = s.size() / total_array_size;
         if s.xtype() != Intermediate {
+            let mut total_array_size = 1;
+            for len in s.lengths(){
+                total_array_size *= len;
+            }
+
+            let individual_size = if total_array_size == 0 {
+                0
+            } else {
+                s.size() / total_array_size
+            };
             let def = IODef {
                 code: TemplateDB::get_signal_id(database, &instance.template_name, s.name()),
                 offset: s.local_id(),
@@ -608,7 +613,11 @@ fn get_info_buses(buses: &Vec<BusInstance>)->(usize, FieldMap){
             for len in &field_info.dimensions{
                 total_array_size *= len;
             }
-            let individual_size = field_info.size / total_array_size;
+            let individual_size = if total_array_size == 0 {
+                0
+            } else {
+                field_info.size / total_array_size
+            };
             let data = FieldData{
                 offset: field_info.offset,
                 size: individual_size,
@@ -664,6 +673,10 @@ pub fn build_circuit(vcp: VCP, flag: CompilationFlags, version: &str) -> Circuit
         circuit.wasm_producer.field_tracking.push(constant.clone());
         circuit.c_producer.field_tracking.push(constant);
     }
+    // we add the min and max int32 to wasm producer
+    circuit.wasm_producer.field_tracking.push("-2147483648".to_string());
+    circuit.wasm_producer.field_tracking.push("2147483647".to_string());
+    //end-up adding -
     for fun in &mut circuit.functions {
         set_arena_size_in_calls(&mut fun.body, &function_to_arena_size);
     }

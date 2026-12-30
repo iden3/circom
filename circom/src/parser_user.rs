@@ -15,6 +15,7 @@ pub fn parse_project(input_info: &Input) -> Result<ProgramArchive, ()> {
         VERSION, 
         input_info.get_link_libraries().to_vec(), 
         &prime,
+        &input_info.prime(),
         flag_no_init
     );
     match result_program_archive {

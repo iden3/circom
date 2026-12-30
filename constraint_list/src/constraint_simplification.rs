@@ -74,7 +74,7 @@ fn build_clusters(linear: LinkedList<C>, no_vars: usize) -> Vec<Cluster> {
     let mut signal_to_cluster = vec![no_linear; no_vars];
     for constraint in linear {
         if !constraint.is_empty(){
-            let signals = C::take_cloned_signals(&constraint);
+            let signals = C::take_cloned_signals_ordered(&constraint);
             let dest = ClusterArena::len(&arena);
             ClusterArena::push(&mut arena, Some(Cluster::new(constraint, signals.len())));
             Vec::push(&mut cluster_to_current, dest);
@@ -258,13 +258,20 @@ fn constant_eq_simplification(
 ) -> (LinkedList<S>, LinkedList<C>) {
     let mut cons = LinkedList::new();
     let mut subs = LinkedList::new();
-    for constraint in c_eq {
+    let mut substituted_signal_values = HashMap::new();
+    for mut constraint in c_eq {
         let mut signals: Vec<_> = C::take_cloned_signals_ordered(&constraint).iter().cloned().collect();
         let signal = signals.pop().unwrap();
         if HashSet::contains(&forbidden, &signal) {
             LinkedList::push_back(&mut cons, constraint);
+        } else if substituted_signal_values.contains_key(&signal){ 
+            let prev_subs = substituted_signal_values.get(&signal).unwrap();
+            C::apply_substitution(&mut constraint, prev_subs, field);
+            C::fix_constraint(&mut constraint, field);
+            LinkedList::push_back(&mut cons, constraint);
         } else {
             let sub = C::clear_signal_from_linear(constraint, &signal, field);
+            substituted_signal_values.insert(signal, sub.clone());
             LinkedList::push_back(&mut subs, sub);
         }
     }
@@ -307,7 +314,7 @@ fn linear_simplification(
             // println!("cluster: {}", id);
             let result = full_simplification(config);
             // println!("End of cluster: {}", id);
-            cluster_tx.send(result).unwrap();
+            cluster_tx.send((id, result)).unwrap();
         };
         ThreadPool::execute(&pool, job);
         let _ = id;
@@ -315,8 +322,14 @@ fn linear_simplification(
     }
     ThreadPool::join(&pool);
 
+    // Threads finish in any order: put the results back in cluster order.
+    let mut results: Vec<_> = (0..no_clusters).map(|_| None).collect();
     for _ in 0..no_clusters {
-        let mut result = simplified_rx.recv().unwrap();
+        let (id, result) = simplified_rx.recv().unwrap();
+        results[id] = Some(result);
+    }
+    for result in results {
+        let mut result = result.unwrap();
         log_substitutions(&result.substitutions, log);
         LinkedList::append(&mut cons, &mut result.constraints);
         LinkedList::append(&mut substitutions, &mut result.substitutions);
@@ -626,10 +639,9 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
             deleted.insert(*sub.from());
         }
         lconst.append(&mut constants);
+        let encoded = build_encoded_fast_substitutions(substitutions.clone());
         for constraint in &mut lconst {
-            for substitution in &substitutions {
-                C::apply_substitution(constraint, substitution, &field);
-            }
+            fast_encoded_constraint_substitution(constraint, &encoded, &field);
             C::fix_constraint(constraint, &field);
         }
         linear = apply_substitution_to_map(

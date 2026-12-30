@@ -91,6 +91,8 @@ fn extend_block(stmt: &mut Statement, state: &mut State, context: &Context) -> V
         let checkpoint_id = state.fresh_id;
         map_init_blocks(stmts);
         map_stmts_with_sugar(stmts, state, context);
+        state.fresh_id = map_asserts(stmts, state.fresh_id);
+        state.fresh_id = map_logs(stmts, state.fresh_id);
         map_substitutions(stmts);
         map_constraint_equalities(stmts);
         state.fresh_id = map_returns(stmts, state.fresh_id);
@@ -123,13 +125,18 @@ fn extend_conditional(
 ) -> Vec<Statement> {
     use Statement::IfThenElse;
     if let IfThenElse { cond, if_case, else_case, .. } = stmt {
-        let mut expands = vec![];
-        expands.append(&mut extend_statement(if_case, state, context));
+        let mut expands_if = extend_statement(if_case, state, context);
+        expands_if.push(*if_case.clone());
+        *if_case = Box::new(Statement::Block { meta: if_case.get_meta().clone(), stmts: expands_if });
         if let Option::Some(s) = else_case {
-            expands.append(&mut extend_statement(s, state, context));
+            let mut expands_else = extend_statement(s, state, context);
+            expands_else.push(*s.clone());
+            *else_case = Some(Box::new(Statement::Block { meta: s.get_meta().clone(), stmts: expands_else }));
+
         }
-        let mut cond_extension = extend_expression(cond, state, context);
-        expands.append(&mut cond_extension.initializations);
+
+        let cond_extension = extend_expression(cond, state, context);
+        let mut expands = cond_extension.initializations;
         let mut expr = vec![cond.clone()];
         sugar_filter(&mut expr, state, &mut expands);
         *cond = expr.pop().unwrap();
@@ -368,16 +375,25 @@ fn extend_infix(expr: &mut Expression, state: &mut State, context: &Context) -> 
 
 fn extend_switch(expr: &mut Expression, state: &mut State, context: &Context) -> ExtendedSyntax {
     use Expression::InlineSwitchOp;
-    if let InlineSwitchOp { if_true, if_false, .. } = expr {
+    if let InlineSwitchOp { cond,  if_true, if_false, inits_true, inits_false, .. } = expr {
+        
+        let mut cond_expand = extend_expression(cond, state, context);
+        let mut cond_v = vec![*cond.clone()];
+        sugar_filter(&mut cond_v, state, &mut cond_expand.initializations);
+        *cond = Box::new(cond_v.pop().unwrap());
         let mut true_expand = extend_expression(if_true, state, context);
         let mut false_expand = extend_expression(if_false, state, context);
-        true_expand.initializations.append(&mut false_expand.initializations);
-        let mut extended = true_expand;
-        let mut expr = vec![*if_true.clone(), *if_false.clone()];
-        sugar_filter(&mut expr, state, &mut extended.initializations);
-        *if_false = Box::new(expr.pop().unwrap());
-        *if_true = Box::new(expr.pop().unwrap());
-        extended
+        let mut expr_true = vec![*if_true.clone()];
+        let mut expr_false = vec![*if_false.clone()];
+        sugar_filter(&mut expr_true, state, &mut true_expand.initializations);
+        sugar_filter(&mut expr_false, state, &mut false_expand.initializations);
+        *if_false = Box::new(expr_false.pop().unwrap());
+        
+        *inits_false = false_expand.initializations;
+        *if_true = Box::new(expr_true.pop().unwrap());
+        *inits_true = true_expand.initializations;
+
+        cond_expand
     } else {
         unreachable!()
     }
@@ -464,7 +480,8 @@ fn extend_call(expr: &mut Expression, state: &mut State, context: &Context) -> E
 fn sugar_filter(elements: &mut Vec<Expression>, state: &mut State, inits: &mut Vec<Statement>) {
     let work = std::mem::replace(elements, Vec::with_capacity(elements.len()));
     for elem in work {
-        let should_be_extracted = elem.is_call() || elem.is_switch() || elem.is_array();
+        let should_be_extracted: bool = elem.is_call() || elem.is_switch() || elem.is_array();
+
         if should_be_extracted {
             let id = state.produce_id();
             let expr = rmv_sugar(&id, elem, inits);
@@ -617,6 +634,84 @@ fn split_return(stmt: Statement, id: usize) -> ReturnSplit {
     }
 }
 
+fn map_asserts(stmts: &mut Vec<Statement>,mut fresh_id: usize) -> usize  {
+    let work = std::mem::take(stmts);
+    for w in work {
+        if w.is_assert() {
+            fresh_id = into_single_assert(w, stmts, fresh_id);
+        } else {
+            stmts.push(w);
+        }
+    }
+    fresh_id
+}
+
+fn into_single_assert(stmt: Statement, stmts: &mut Vec<Statement>, mut fresh_id: usize) -> usize{
+        use Statement::Assert;
+        if let Assert { arg, meta } = stmt {
+            
+            let new_arg = if arg.is_switch() || arg.is_array() || arg.is_call(){
+                let id = fresh_id.to_string();
+                fresh_id += 1;
+                let new_arg = rmv_sugar(&id, arg, stmts);
+                new_arg
+            } else {
+                arg
+            };
+            stmts.push(Statement::Assert { arg: new_arg   , meta });
+        }
+        else{
+            stmts.push(stmt);
+        }
+        fresh_id
+}
+
+
+
+fn map_logs(stmts: &mut Vec<Statement>,mut fresh_id: usize) -> usize  {
+    let work = std::mem::take(stmts);
+    for w in work {
+        if w.is_log_call() {
+            fresh_id = into_single_log(w, stmts, fresh_id);
+        } else {
+            stmts.push(w);
+        }
+    }
+    fresh_id
+}
+
+fn into_single_log(stmt: Statement, stmts: &mut Vec<Statement>, mut fresh_id: usize) -> usize{
+        use Statement::LogCall;
+        if let LogCall {args, meta } = stmt {
+            let mut new_args = Vec::new();
+            for arg in args{
+                match arg{
+                    LogArgument::LogExp(expr) =>{
+                        if expr.is_switch() || expr.is_array() || expr.is_call(){
+                            let id = fresh_id.to_string();
+                            fresh_id += 1;
+
+                            let new_expr = rmv_sugar(&id, expr, stmts);
+                            new_args.push(LogArgument::LogExp(new_expr));
+                        }
+                        else{
+                            new_args.push(LogArgument::LogExp(expr));
+                        }
+                    }
+                    LogArgument::LogStr(v) =>{
+                        new_args.push(LogArgument::LogStr(v));
+                    }
+                }
+            }
+            stmts.push(Statement::LogCall { args: new_args, meta });
+        }
+        else{
+            stmts.push(stmt);
+        } 
+        fresh_id
+}
+
+
 fn into_single_substitution(stmt: Statement, stmts: &mut Vec<Statement>) {
     use Statement::Substitution;
     match &stmt {
@@ -630,8 +725,10 @@ fn rhe_switch_case(stmt: Statement, stmts: &mut Vec<Statement>) {
     use Expression::InlineSwitchOp;
     use Statement::{Block, IfThenElse, Substitution};
     if let Substitution { var, access, op, rhe, meta } = stmt {
-        if let InlineSwitchOp { cond, if_true, if_false, .. } = rhe {
-            let mut if_assigns = vec![];
+        if let InlineSwitchOp { cond, if_true, if_false, mut inits_true, mut inits_false, .. } = rhe {
+            
+            map_substitutions(&mut inits_true);
+            let mut if_assigns = inits_true.clone();
             let sub_if = Substitution {
                 meta: meta.clone(),
                 var: var.clone(),
@@ -639,10 +736,15 @@ fn rhe_switch_case(stmt: Statement, stmts: &mut Vec<Statement>) {
                 op: op.clone(),
                 rhe: *if_true,
             };
-            if_assigns.push(sub_if);
-            let mut else_assigns = vec![];
+
+            into_single_substitution(sub_if, &mut if_assigns);
+            //if_assigns.push(sub_if);
+            map_substitutions(&mut inits_false);
+            let mut else_assigns = inits_false.clone();
             let sub_else = Substitution { op, var, access, meta: meta.clone(), rhe: *if_false };
-            else_assigns.push(sub_else);
+            //else_assigns.push(sub_else);
+            into_single_substitution(sub_else, &mut else_assigns);
+
             let if_body = Block { stmts: if_assigns, meta: meta.clone() };
             let else_body = Block { stmts: else_assigns, meta: meta.clone() };
             let stmt = IfThenElse {
