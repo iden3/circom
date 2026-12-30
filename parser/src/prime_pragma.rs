@@ -24,7 +24,7 @@ pub fn check_prime_security(prime: &str) -> Option<Report> {
         return None;
     }
     let mut report = Report::warning(
-        "The security of prime bn128 is compromised: after the improvements of the number field sieve attacks (exTNFS), its security level is estimated at around 100 bits, instead of the 128 bits it was designed for".to_string(),
+        "The security of prime bn128 is compromised".to_string(),
         ReportCode::Bn128SecurityWarning,
     );
     report.add_note("If your proving system supports it, consider compiling the circuit for a prime with a higher security level, like bls12381 (the default prime)".to_string());
