@@ -112,6 +112,11 @@ pub fn shift_l(left: &BigInt, right: &BigInt, field: &BigInt) -> Result<BigInt, 
     let two = BigInt::from(2);
     let top = field / &two;
     if right <= &top {
+        // Only the low `field.bits()` bits of left * 2^k are kept, so a
+        // shift by at least that many bits is zero: do not build 2^k.
+        if right >= &BigInt::from(field.bits()) {
+            return Result::Ok(BigInt::from(0));
+        }
         let usize_repr = right
             .to_usize()
             .map_or(Result::Err(ArithmeticError::DivisionByZero), |a| Result::Ok(a))?;
@@ -125,6 +130,11 @@ pub fn shift_r(left: &BigInt, right: &BigInt, field: &BigInt) -> Result<BigInt, 
     let two = BigInt::from(2);
     let top = field / &two;
     if right <= &top {
+        // left / 2^k is zero once k reaches the bit length of left: do not
+        // build 2^k.
+        if right >= &BigInt::from(left.bits()) {
+            return Result::Ok(BigInt::from(0));
+        }
         let usize_repr = right
             .to_usize()
             .map_or(Result::Err(ArithmeticError::DivisionByZero), |a| Result::Ok(a))?;
@@ -218,6 +228,8 @@ pub fn greater_eq(left: &BigInt, right: &BigInt, field: &BigInt) -> BigInt {
 mod tests {
     use super::*;
     const FIELD: &str = "257";
+    const BN128: &str =
+        "21888242871839275222246405745257275088548364400416034343698204186575808495617";
     #[test]
     fn mod_check() {
         let a = BigInt::from(-8);
@@ -257,6 +269,47 @@ mod tests {
         let big_num_modulus = modulus(&big_num, &field);
         assert_eq!(big_num_complement_complement, big_num_modulus);
     }
+
+    fn bn128() -> BigInt {
+        BigInt::parse_bytes(BN128.as_bytes(), 10).expect("generating the big int was not possible")
+    }
+
+    fn assert_shifts_by_k_are_zero(k: &BigInt, field: &BigInt) {
+        let five = BigInt::from(5);
+        let zero = Some(BigInt::from(0));
+        assert_eq!(shift_l(&five, k, field).ok(), zero);
+        assert_eq!(shift_r(&five, k, field).ok(), zero);
+        // p - k selects the opposite shift by k.
+        assert_eq!(shift_l(&five, &(field - k), field).ok(), zero);
+        assert_eq!(shift_r(&five, &(field - k), field).ok(), zero);
+    }
+
+    #[test]
+    fn shift_by_amount_above_usize_is_zero() {
+        // 2^70 is below p/2 but does not fit in a usize (#422).
+        let field = bn128();
+        assert_shifts_by_k_are_zero(&num_traits::pow(BigInt::from(2), 70), &field);
+    }
+
+    #[test]
+    fn shift_by_large_amount_does_not_build_two_to_the_k() {
+        // Building 2^2_000_000_000 hangs the compiler (#416).
+        let field = bn128();
+        assert_shifts_by_k_are_zero(&BigInt::from(field.bits()), &field);
+        assert_shifts_by_k_are_zero(&BigInt::from(2_000_000_000u64), &field);
+    }
+
+    #[test]
+    fn shift_below_the_field_bits_is_unchanged() {
+        let field = bn128();
+        let one = BigInt::from(1);
+        let top_bit = field.bits() - 1;
+        let top = BigInt::from(top_bit);
+        let two_to_top = num_traits::pow(BigInt::from(2), top_bit);
+        assert_eq!(shift_l(&one, &top, &field).ok(), Some(two_to_top));
+        assert_eq!(shift_r(&(&field - &one), &top, &field).ok(), Some(one));
+    }
+
     #[test]
     fn lesser_eq_test() {
         let field = BigInt::parse_bytes(FIELD.as_bytes(), 10)
