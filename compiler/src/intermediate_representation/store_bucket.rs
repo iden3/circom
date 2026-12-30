@@ -344,8 +344,9 @@ impl WriteWasm for StoreBucket {
 		} else { 
 		    instructions.push(set_constant(&size_src.to_string()));
 		}
+		instructions.push(set_local(producer.get_aux_1_tag()));
 		instructions.push(tee_local(producer.get_aux_0_tag()));
-		instructions.push(tee_local(producer.get_aux_1_tag()));
+		instructions.push(get_local(producer.get_aux_1_tag()));
 		instructions.push(lt32_u());
 		instructions.push(format!("{} (result i32)", add_if()));
 		instructions.push(get_local(producer.get_aux_0_tag()));
