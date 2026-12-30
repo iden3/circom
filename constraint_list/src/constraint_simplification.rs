@@ -5,7 +5,10 @@ use circom_algebra::num_bigint::BigInt;
 use circom_algebra::modular_arithmetic;
 use constraint_writers::json_writer::SubstitutionJSON;
 use std::collections::{HashMap, HashSet, LinkedList, BTreeSet, VecDeque, BTreeMap};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use z3::ast::{Bool, Int};
 use z3::{Config, Optimize, Solver, SatResult, with_z3_config};
 use std::str::FromStr;
@@ -21,6 +24,7 @@ use std::time::Instant;
 struct CadicalTimeout {
     started: Instant,
     timeout: f32,
+    timed_out: Arc<AtomicBool>,
 }
 
 // Accumulated timeout for all the calls of the same cluster
@@ -29,13 +33,22 @@ impl CadicalTimeout {
         Self {
             started: Instant::now(),
             timeout: timeout_seconds,
+            timed_out: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn new_with_state(timeout_seconds: f32, timed_out: Arc<AtomicBool>) -> Self {
+        Self { started: Instant::now(), timeout: timeout_seconds, timed_out }
     }
 }
 
 impl Callbacks for CadicalTimeout {
     fn terminate(&mut self) -> bool {
-        self.started.elapsed().as_secs_f32() >= self.timeout
+        let timed_out = self.started.elapsed().as_secs_f32() >= self.timeout;
+        if timed_out {
+            self.timed_out.store(true, Ordering::Relaxed);
+        }
+        timed_out
     }
 }
 
@@ -165,43 +178,51 @@ fn build_expr_clusters(
     let mut cluster_to_current: ClusterPath = (0..no_expressions).collect();
     let mut pair_to_expression: HashMap<(usize, usize, BigInt), usize> = HashMap::new();
 
+    // let constant = C::constant_coefficient();
+    // let zero = BigInt::from(0);
+
     for expression_id in 0..no_expressions {
         let (_, expr, _) = &expressions[expression_id];
-        let constant = C::constant_coefficient();
-        let terms: Vec<(usize, &BigInt)> = expr
-            .iter()
-            .filter(|(signal, coefficient)| {
-                **signal != constant && **coefficient != BigInt::from(0)
-            })
-            .map(|(signal, coefficient)| (*signal, coefficient))
-            .collect();
 
-        for i in 0..terms.len() {
-            for j in i + 1..terms.len() {
-                let (signal_a, coeff_a) = terms[i];
-                let (signal_b, coeff_b) = terms[j];
-                let ratio = match modular_arithmetic::div(coeff_b, coeff_a, field) {
-                    Ok(ratio) => ratio,
-                    Err(_) => continue,
-                };
-                let pair = (signal_a, signal_b, ratio);
+        for (signal_a, signal_b, _, ratio) in get_expression_pairs(expr, field) {
+            let pair = (signal_a, signal_b, ratio);
 
-                if let Some(previous_expression) = pair_to_expression.get(&pair) {
-                    arena_merge(&mut cluster_to_current, *previous_expression, expression_id);
-                } else {
-                    pair_to_expression.insert(pair, expression_id);
-                }
+            if let Some(previous_expression) = pair_to_expression.get(&pair) {
+                arena_merge(&mut cluster_to_current, *previous_expression, expression_id);
+            } else {
+                pair_to_expression.insert(pair, expression_id);
             }
         }
+
+        // let terms: Vec<(usize, &BigInt)> = expr
+        //     .iter()
+        //     .filter(|(signal, coefficient)| **signal != constant && **coefficient != zero)
+        //     .map(|(signal, coefficient)| (*signal, coefficient))
+        //     .collect();
+
+        // for i in 0..terms.len() {
+        //     for j in i + 1..terms.len() {
+        //         let (signal_a, coeff_a) = terms[i];
+        //         let (signal_b, coeff_b) = terms[j];
+        //         let ratio = match modular_arithmetic::div(coeff_b, coeff_a, field) {
+        //             Ok(ratio) => ratio,
+        //             Err(_) => continue,
+        //         };
+        //         let pair = (signal_a, signal_b, ratio);
+
+        //         if let Some(previous_expression) = pair_to_expression.get(&pair) {
+        //             arena_merge(&mut cluster_to_current, *previous_expression, expression_id);
+        //         } else {
+        //             pair_to_expression.insert(pair, expression_id);
+        //         }
+        //     }
+        // }
     }
 
     let mut clusters: Vec<Vec<usize>> = Vec::new();
 
     for expression_id in 0..no_expressions {
-        let root = shrink_jumps_and_find(
-            &mut cluster_to_current,
-            expression_id,
-        );
+        let root = shrink_jumps_and_find(&mut cluster_to_current, expression_id);
 
         while clusters.len() <= root {
             clusters.push(Vec::new());
@@ -215,37 +236,82 @@ fn build_expr_clusters(
     clusters
 }
 
-fn get_expression_pairs(expression: &BTreeMap<usize, BigInt>, field: &BigInt) -> Vec<(usize, usize, BigInt, BigInt)> {
-    let mut pairs = Vec::new();
+fn inverse(values: &[&BigInt], field: &BigInt) -> Option<Vec<BigInt>> {
+    let mut prefixes = Vec::with_capacity(values.len());
+    let mut product = BigInt::from(1);
+    for &value in values {
+        prefixes.push(product.clone());
+        product = modular_arithmetic::mul(&product, value, field);
+    }
 
-    let terms: Vec<(&usize, &BigInt)> = expression.iter().filter(|(signal, coeff)| **signal != 0 && **coeff != BigInt::from(0)).collect();
+    let mut suffix_inverse = modular_arithmetic::div(&BigInt::from(1), &product, field).ok()?;
+    let mut inverses = vec![BigInt::from(0); values.len()];
+    for i in (0..values.len()).rev() {
+        inverses[i] = modular_arithmetic::mul(&suffix_inverse, &prefixes[i], field);
+        suffix_inverse = modular_arithmetic::mul(&suffix_inverse, values[i], field);
+    }
+
+    Some(inverses)
+}
+
+fn get_expression_pairs(
+    expression: &BTreeMap<usize, BigInt>,
+    field: &BigInt,
+) -> Vec<(usize, usize, BigInt, BigInt)> {
+
+    let zero = BigInt::from(0);
+    let terms: Vec<(&usize, &BigInt)> = expression
+        .iter()
+        .filter(|(signal, coeff)| **signal != 0 && **coeff != zero)
+        .collect();
+
+    if terms.len() < 2 { return Vec::new(); }
+
+    let coefficients: Vec<&BigInt> = terms.iter().map(|(_, coeff)| *coeff).collect();
+    let inverses = match inverse(&coefficients, field) {
+        Some(inverses) => inverses,
+        None => return Vec::new(),
+    };
+
+    let mut pairs = Vec::with_capacity(terms.len() * (terms.len() - 1) / 2);
 
     for i in 0..terms.len() {
         for j in (i + 1)..terms.len() {
-            let signal_a = *terms[i].0;
-            let signal_b = *terms[j].0;
+            // let signal_a = *terms[i].0;
+            // let signal_b = *terms[j].0;
 
-            let coeff_a = terms[i].1;
-            let coeff_b = terms[j].1;
+            // let coeff_a = terms[i].1;
+            // let coeff_b = terms[j].1;
 
             // aux = signal_a + ratio * signal_b
-            if let Ok(ratio) = modular_arithmetic::div(coeff_b, coeff_a, field) {
-                pairs.push((signal_a, signal_b, BigInt::from(1), ratio));
-            }
+            let ratio = modular_arithmetic::mul(terms[j].1, &inverses[i], field);
+            pairs.push((*terms[i].0, *terms[j].0, BigInt::from(1), ratio));
+            // if let Ok(ratio) = modular_arithmetic::div(coeff_b, coeff_a, field) {
+            //     pairs.push((signal_a, signal_b, BigInt::from(1), ratio));
+            // }
         }
     }
 
     pairs
 }
 
-fn count_variable_pairs(cluster: &[usize], expressions: &[(usize, BTreeMap<usize, BigInt>, usize)], field: &BigInt) -> 
-(Vec<Vec<(usize, usize, BigInt, BigInt)>>, BTreeMap<(usize, usize, BigInt, BigInt), BTreeSet<usize>>, BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>) {
-// (Vec<Vec<(usize, usize, BigInt, BigInt)>>, BTreeMap<(usize, usize, BigInt, BigInt), usize>, BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>) {
+fn count_variable_pairs(
+    cluster: &[usize],
+    expressions: &[(usize, BTreeMap<usize, BigInt>, usize)],
+    field: &BigInt,
+) -> (
+    Vec<Vec<(usize, usize, BigInt, BigInt)>>,
+    BTreeMap<(usize, usize, BigInt, BigInt), BTreeSet<usize>>,
+    BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>,
+) {
+    // (Vec<Vec<(usize, usize, BigInt, BigInt)>>, BTreeMap<(usize, usize, BigInt, BigInt), usize>, BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>) {
 
     // let mut frequencies: BTreeMap<(usize, usize, BigInt, BigInt), usize> = BTreeMap::new();
-    let mut occurrences: BTreeMap<(usize, usize, BigInt, BigInt), BTreeSet<usize>> = BTreeMap::new();
+    let mut occurrences: BTreeMap<(usize, usize, BigInt, BigInt), BTreeSet<usize>> =
+        BTreeMap::new();
     let mut pairs_by_expression = vec![Vec::new(); expressions.len()];
-    let mut pairs_by_frequency: BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>> = BTreeMap::new();
+    let mut pairs_by_frequency: BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>> =
+        BTreeMap::new();
 
     for &expression_id in cluster {
         let (_, expression, _) = &expressions[expression_id];
@@ -277,7 +343,6 @@ fn add_pair_frequency(
     occurrences: &mut BTreeMap<(usize, usize, BigInt, BigInt), BTreeSet<usize>>,
     pairs_by_frequency: &mut BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>,
 ) {
-
     // let old_frequency = frequencies.get(&pair).copied().unwrap_or(0);
     let old_frequency = occurrences.get(&pair).map_or(0, |expression_ids| expression_ids.len());
 
@@ -298,10 +363,7 @@ fn add_pair_frequency(
 
     // frequencies.insert(pair.clone(), new_frequency);
     if new_frequency > 1 {
-        pairs_by_frequency
-            .entry(new_frequency)
-            .or_insert_with(BTreeSet::new)
-            .insert(pair);
+        pairs_by_frequency.entry(new_frequency).or_insert_with(BTreeSet::new).insert(pair);
     }
 }
 
@@ -316,7 +378,6 @@ fn remove_pair_frequency(
     occurrences: &mut BTreeMap<(usize, usize, BigInt, BigInt), BTreeSet<usize>>,
     pairs_by_frequency: &mut BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>,
 ) {
-
     let expression_ids = match occurrences.get_mut(pair) {
         Some(expression_ids) => expression_ids,
         None => return,
@@ -352,8 +413,9 @@ fn remove_pair_frequency(
     }
 }
 
-fn select_most_frequent_pair(pairs_by_frequency: &BTreeMap<usize,BTreeSet<(usize, usize, BigInt, BigInt)>>) -> Option<((usize, usize, BigInt, BigInt), usize)> {
-
+fn select_most_frequent_pair(
+    pairs_by_frequency: &BTreeMap<usize, BTreeSet<(usize, usize, BigInt, BigInt)>>,
+) -> Option<((usize, usize, BigInt, BigInt), usize)> {
     let (&frequency, pairs) = pairs_by_frequency.iter().next_back()?;
     if frequency <= 1 {
         return None;
@@ -371,7 +433,11 @@ fn select_any_occurrence_pair(
     Some((pair.clone(), *expression_id))
 }
 
-fn create_aux_constraint(auxiliary: usize, pair: &(usize, usize, BigInt, BigInt), field: &BigInt) -> C {
+fn create_aux_constraint(
+    auxiliary: usize,
+    pair: &(usize, usize, BigInt, BigInt),
+    field: &BigInt,
+) -> C {
     let mut coefficients = BTreeMap::new();
 
     coefficients.insert(0, BigInt::from(0));
@@ -385,23 +451,40 @@ fn create_aux_constraint(auxiliary: usize, pair: &(usize, usize, BigInt, BigInt)
     S::substitution_into_constraint(substitution, field)
 }
 
-fn apply_pair_to_cluster(storage: &mut ConstraintStorage, cluster: &[usize], expressions: &[(usize, BTreeMap<usize, BigInt>, usize)], pair: (usize, usize, BigInt, BigInt), aux_signals: &mut BTreeMap<(usize, usize, BigInt, BigInt), usize>, next_aux: &mut usize, non_linear_map: &mut SignalToConstraints, field: &BigInt) 
--> (usize, Vec<usize>) {
-    let aux = aux_signals.get(&pair).copied().unwrap_or(*next_aux);
+fn apply_pair_to_cluster(
+    storage: &mut ConstraintStorage,
+    cluster: &[usize],
+    expressions: &[(usize, BTreeMap<usize, BigInt>, usize)],
+    pair: (usize, usize, BigInt, BigInt),
+    aux_signals: &mut BTreeMap<(usize, usize, BigInt, BigInt), usize>,
+    next_aux: &mut usize,
+    non_linear_map: &mut SignalToConstraints,
+    field: &BigInt,
+) -> (usize, Vec<usize>) {
+    // let aux = aux_signals.get(&pair).copied().unwrap_or(*next_aux);
+    let existing_aux = aux_signals.get(&pair).copied();
+    let aux = existing_aux.unwrap_or(*next_aux);
+
     let (signal_a, signal_b, coeff_a, coeff_b) = (&pair.0, &pair.1, &pair.2, &pair.3);
-    let mut processed_constraints = BTreeSet::new();
-    let mut modified_constraints = Vec::new();
-    let mut modified_ids = Vec::new();
+    let mut previous_constraint = None;
+    // let mut modified_constraints = Vec::new();
+    // let mut modified_ids = Vec::new();
+    let mut modified_constraints = Vec::with_capacity(cluster.len());
+    let mut modified_ids = Vec::with_capacity(cluster.len());
 
     for &expression_id in cluster {
         let (constraint_id, _, _) = &expressions[expression_id];
 
-        if !processed_constraints.insert(*constraint_id) {
+        if previous_constraint == Some(*constraint_id) {
             continue;
         }
 
+        previous_constraint = Some(*constraint_id);
+
         let mut constraint = storage.read_constraint(*constraint_id).unwrap();
-        if constraint.replace_pair_with_auxiliary(*signal_a, coeff_a, *signal_b, coeff_b, aux, field) {
+        if constraint
+            .replace_pair_with_auxiliary(*signal_a, coeff_a, *signal_b, coeff_b, aux, field)
+        {
             modified_constraints.push((*constraint_id, constraint));
             modified_ids.push(*constraint_id);
         }
@@ -411,7 +494,8 @@ fn apply_pair_to_cluster(storage: &mut ConstraintStorage, cluster: &[usize], exp
         return (aux, modified_ids);
     }
 
-    if !aux_signals.contains_key(&pair) {
+    // if !aux_signals.contains_key(&pair) {
+    if existing_aux.is_none() {
         let constraint = create_aux_constraint(aux, &pair, field);
         let constraint_id = storage.add_constraint(constraint);
         non_linear_map.entry(aux).or_insert_with(LinkedList::new).push_back(constraint_id);
@@ -427,6 +511,36 @@ fn apply_pair_to_cluster(storage: &mut ConstraintStorage, cluster: &[usize], exp
     (aux, modified_ids)
 }
 
+fn apply_pair_to_staged_cluster(
+    constraints: &mut BTreeMap<usize, C>,
+    cluster: &[usize],
+    expressions: &[(usize, BTreeMap<usize, BigInt>, usize)],
+    pair: &(usize, usize, BigInt, BigInt),
+    auxiliary: usize,
+    field: &BigInt,
+) -> Vec<usize> {
+    let mut processed_constraints = BTreeSet::new();
+    let mut modified_ids = Vec::new();
+
+    for &expression_id in cluster {
+        let constraint_id = expressions[expression_id].0;
+        if !processed_constraints.insert(constraint_id) {
+            continue;
+        }
+
+        let constraint =
+            constraints.get_mut(&constraint_id).expect("staged cluster constraint must exist");
+        if constraint
+            .replace_pair_with_auxiliary(pair.0, &pair.2, pair.1, &pair.3, auxiliary, field)
+        {
+            constraint.normalize_constraint(field);
+            modified_ids.push(constraint_id);
+        }
+    }
+
+    modified_ids
+}
+
 fn restore_plonk_constraints(
     storage: &mut ConstraintStorage,
     aux_signals: &BTreeMap<(usize, usize, BigInt, BigInt), usize>,
@@ -436,7 +550,8 @@ fn restore_plonk_constraints(
     field: &BigInt,
 ) {
     let mut substitutions = Vec::with_capacity(aux_signals.len());
-    let mut auxiliary_sources: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    // let mut auxiliary_sources: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut auxiliary_sources: HashMap<usize, Vec<usize>> = HashMap::with_capacity(aux_signals.len());
     for (pair, auxiliary) in aux_signals {
         let mut coefficients = BTreeMap::new();
         coefficients.insert(C::constant_coefficient(), BigInt::from(0));
@@ -446,41 +561,65 @@ fn restore_plonk_constraints(
         substitutions.push((*auxiliary, S::new(*auxiliary, A::Linear { coefficients }).unwrap()));
         auxiliary_sources.insert(*auxiliary, vec![pair.0, pair.1]);
     }
-    substitutions.sort_by(|(left, _), (right, _)| right.cmp(left));
+    let substitutions: HashMap<usize, S> = substitutions.into_iter().collect();
 
     let definition_ids: BTreeSet<usize> = auxiliary_constraint_ids.values().cloned().collect();
-    for constraint_id in storage.get_ids() {
+    let constraint_ids = storage.get_ids();
+
+    for constraint_id in constraint_ids.iter().copied() {
         if !definition_ids.contains(&constraint_id) {
             let mut constraint = storage.read_constraint(constraint_id).unwrap();
             let mut changed = true;
             // Repeats while the constraint is plonk after substituying
             while changed {
                 changed = false;
-                for (auxiliary, substitution) in &substitutions {
-                    if !constraint.a().contains_key(auxiliary)
-                        && !constraint.b().contains_key(auxiliary)
-                        && !constraint.c().contains_key(auxiliary)
-                    {
-                        continue;
-                    }
+                let mut limit = usize::MAX;
 
+                while let Some(auxiliary) = constraint
+                    .a()
+                    .keys()
+                    .chain(constraint.b().keys())
+                    .chain(constraint.c().keys())
+                    .copied()
+                    .filter(|signal| *signal < limit && substitutions.contains_key(signal))
+                    .max()
+                {
+                    limit = auxiliary;
                     let mut candidate = constraint.clone();
-                    C::apply_substitution(&mut candidate, substitution, field);
-                    // candidate.normalize_constraint(field);
+                    C::apply_substitution(&mut candidate, &substitutions[&auxiliary], field);
                     if candidate.is_plonk() {
                         constraint = candidate;
                         changed = true;
                     }
                 }
+
+                // for (auxiliary, substitution) in &substitutions {
+                //     if !constraint.a().contains_key(auxiliary)
+                //         && !constraint.b().contains_key(auxiliary)
+                //         && !constraint.c().contains_key(auxiliary)
+                //     {
+                //         continue;
+                //     }
+
+                //     let mut candidate = constraint.clone();
+                //     C::apply_substitution(&mut candidate, substitution, field);
+                //     // candidate.normalize_constraint(field);
+                //     if candidate.is_plonk() {
+                //         constraint = candidate;
+                //         changed = true;
+                //     }
+                // }
             }
             storage.replace(constraint_id, constraint);
         }
     }
 
     // Checks which variables are not necessary and deletes them
-    let mut used_auxiliaries = BTreeSet::new();
-    let mut pending = Vec::new();
-    for constraint_id in storage.get_ids() {
+    // let mut used_auxiliaries = BTreeSet::new();
+    let mut used_auxiliaries = HashSet::with_capacity(auxiliary_sources.len());
+    // let mut pending = Vec::new();
+    let mut pending = Vec::with_capacity(auxiliary_sources.len());
+    for constraint_id in constraint_ids.iter().copied() {
         if definition_ids.contains(&constraint_id) {
             continue;
         }
@@ -492,14 +631,28 @@ fn restore_plonk_constraints(
         }
     }
 
+    // while let Some(auxiliary) = pending.pop() {
+    //     if !used_auxiliaries.insert(auxiliary) {
+    //         continue;
+    //     }
+    //     if let Some(sources) = auxiliary_sources.get(&auxiliary) {
+    //         for source in sources {
+    //             if auxiliary_sources.contains_key(source) {
+    //                 pending.push(*source);
+    //             }
+    //         }
+    //     }
+    // }
+
     while let Some(auxiliary) = pending.pop() {
         if !used_auxiliaries.insert(auxiliary) {
             continue;
         }
+
         if let Some(sources) = auxiliary_sources.get(&auxiliary) {
-            for source in sources {
-                if auxiliary_sources.contains_key(source) {
-                    pending.push(*source);
+            for &source in sources {
+                if auxiliary_sources.get(&source).is_some() {
+                    pending.push(source);
                 }
             }
         }
@@ -2125,25 +2278,26 @@ fn replace_pair_in_expression(
     let (signal_a, signal_b, pair_coeff_a, pair_coeff_b) = pair;
 
     let (coeff_a, coeff_b) = match (expression.get(signal_a), expression.get(signal_b)) {
-        (Some(coeff_a), Some(coeff_b)) => (coeff_a.clone(), coeff_b.clone()),
+        (Some(coeff_a), Some(coeff_b)) => (coeff_a, coeff_b),
         _ => return false,
     };
-
-    let same_ratio = match (
-        modular_arithmetic::div(&coeff_b, &coeff_a, field),
-        modular_arithmetic::div(pair_coeff_b, pair_coeff_a, field),
-    ) {
-        (Ok(expression_ratio), Ok(pair_ratio)) => expression_ratio == pair_ratio,
-        _ => false,
-    };
-
-    if !same_ratio {
+    
+    if modular_arithmetic::mul(coeff_b, pair_coeff_a, field) != modular_arithmetic::mul(coeff_a, pair_coeff_b, field) {
         return false;
     }
 
+    let factor = if *pair_coeff_a == BigInt::from(1) {
+        coeff_a.clone()
+    } else {
+        match modular_arithmetic::div(coeff_a, pair_coeff_a, field) {
+            Ok(factor) => factor,
+            Err(_) => return false,
+        }
+    };
+
     expression.remove(signal_a);
     expression.remove(signal_b);
-    expression.insert(auxiliary, coeff_a);
+    expression.insert(auxiliary, factor);
 
     true
 }
@@ -2153,10 +2307,8 @@ fn greedy_variables_upper_bound(
     cluster: &[usize],
     field: &BigInt,
 ) -> Vec<((usize, usize, BigInt, BigInt), usize)> {
-    let mut cluster_expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = cluster
-        .iter()
-        .map(|&expression_id| expressions[expression_id].clone())
-        .collect();
+    let mut cluster_expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> =
+        cluster.iter().map(|&expression_id| expressions[expression_id].clone()).collect();
 
     let expression_ids: Vec<usize> = (0..cluster_expressions.len()).collect();
     let (mut pairs_by_expression, mut occurences, mut pairs_by_frequency) =
@@ -2245,7 +2397,8 @@ fn greedy_variables_upper_bound(
 struct SatClusterModel {
     k: usize,
     model: std::collections::HashMap<i32, bool>,
-    coeffs_and_vars: Vec<usize>,
+    greedy_solution: Vec<((usize, usize, BigInt, BigInt), usize)>,
+    coeffs_and_vars: Vec<(usize, BigInt)>,
     vars_composition: Vec<i32>,
     expr_use_vars: Vec<i32>,
     rows_expr: usize,
@@ -2260,10 +2413,7 @@ enum ClusterSolution {
     // SAT solution
     Sat(SatClusterModel),
     // Any solution better than the greedy one
-    Greedy {
-        bound: usize,
-        solution: Vec<((usize, usize, BigInt, BigInt), usize)>,
-    },
+    Greedy { bound: usize, solution: Vec<((usize, usize, BigInt, BigInt), usize)> },
 }
 
 struct SolvedCluster {
@@ -2271,8 +2421,6 @@ struct SolvedCluster {
     log: String,
 }
 
-// fn variables_optimization_cadical(
-    // storage: &mut ConstraintStorage,
 fn solve_cluster_cadical(
     expression: &[(usize, BTreeMap<usize, BigInt>, usize)],
     cluster: &[usize],
@@ -2281,11 +2429,9 @@ fn solve_cluster_cadical(
     // non_linear_map: &mut SignalToConstraints,
     field: &BigInt,
     cluster_id: usize,
-    greedy_solution: Vec<((usize, usize, BigInt, BigInt), usize)>
-    // auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
-    // cadical_output: &mut dyn IoWrite,
+    greedy_solution: Vec<((usize, usize, BigInt, BigInt), usize)>, // auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
+                                                                   // cadical_output: &mut dyn IoWrite,
 ) -> SolvedCluster {
-
     let mut cadical_log_buffer = String::new();
     macro_rules! cadical_log {
         ($($argument:tt)*) => {
@@ -2295,7 +2441,7 @@ fn solve_cluster_cadical(
     }
 
     let mut constraints_ids = Vec::new();
-    let mut coeffs_and_vars: Vec<usize> = Vec::new();
+    let mut coeffs_and_vars: Vec<(usize, BigInt)> = Vec::new();
 
     for &expression_id in cluster {
         let constraint_id = expression[expression_id].0;
@@ -2309,8 +2455,10 @@ fn solve_cluster_cadical(
                 continue;
             }
 
-            if !coeffs_and_vars.contains(var) {
-                coeffs_and_vars.push(*var);
+            let pair = (*var, coeff.clone());
+
+            if !coeffs_and_vars.contains(&pair) {
+                coeffs_and_vars.push(pair);
             }
         }
     }
@@ -2321,8 +2469,8 @@ fn solve_cluster_cadical(
         let expression_coeffs = &expression[expression_id].1;
         let mut v = Vec::new();
 
-        for var in &coeffs_and_vars {
-            let present = expression_coeffs.get(var).map_or(false, |coeff| coeff != &BigInt::from(0));
+        for (var, coeff) in &coeffs_and_vars {
+            let present = expression_coeffs.get(var) == Some(coeff);
             v.push(present);
         }
 
@@ -2344,10 +2492,7 @@ fn solve_cluster_cadical(
             cluster_id
         );
         // return;
-        return SolvedCluster {
-            solution: ClusterSolution::NoAuxiliaries,
-            log: cadical_log_buffer,
-        };
+        return SolvedCluster { solution: ClusterSolution::NoAuxiliaries, log: cadical_log_buffer };
     }
 
     let mut solver: CadicalSolver<CadicalTimeout> = CadicalSolver::default();
@@ -2475,7 +2620,6 @@ fn solve_cluster_cadical(
     }
 
     // Empty or formed with exactly 2 variables
-    // println!("Start maximum 2 signals");
     for v in 0..rows_vars {
         // At most 2 variables
         for c in 0..cols_vars {
@@ -2579,7 +2723,6 @@ fn solve_cluster_cadical(
         //     }
         // }
     }
-    // println!("End maximum 2 signals");
 
     // Empty vars
     let mut empty = Vec::new();
@@ -2643,9 +2786,9 @@ fn solve_cluster_cadical(
 
     // A variable can only represent expressions whose coefficients are proportional over all the signals it contains.
     for c1 in 0..coeffs_and_vars.len() {
-        let sig1 = coeffs_and_vars[c1];
+        let sig1 = coeffs_and_vars[c1].0;
         for c2 in (c1 + 1)..coeffs_and_vars.len() {
-            let sig2 = coeffs_and_vars[c2];
+            let sig2 = coeffs_and_vars[c2].0;
 
             for e1 in 0..rows_expr {
                 if !vars_per_expression[e1][c1] || !vars_per_expression[e1][c2] {
@@ -2662,14 +2805,14 @@ fn solve_cluster_cadical(
                         continue;
                     }
                     let expr2 = &expression[cluster[e2]].1;
-                    let ratio2 = match modular_arithmetic::div(&expr2[&sig2], &expr2[&sig1], field) {
+                    let ratio2 = match modular_arithmetic::div(&expr2[&sig2], &expr2[&sig1], field)
+                    {
                         Ok(r) => r,
                         Err(_) => continue,
                     };
 
                     if ratio1 != ratio2 {
                         for v in 0..rows_vars {
-                            // v se usa en e1 si expr_uses(e1, v) o alguna v_top usada por e1 contiene ambos
                             solver.add_clause([
                                 -get_expr_uses(e1, v),
                                 -get_expr_uses(e2, v),
@@ -2706,31 +2849,31 @@ fn solve_cluster_cadical(
         }
     }
 
-    for v in 0..rows_vars {
-        ///////////////////////
-        for base_source in 0..coeffs_and_vars.len() {
-            for previous_aux in 0..v {
-                solver.add_clause([
-                    -get_v_composition(v, base_source),
-                    -get_v_composition(v, coeffs_and_vars.len() + previous_aux),
-                    -subexpressions_var[previous_aux][base_source],
-                ]);
-            }
-        }
+    // for v in 0..rows_vars {
+    //     ///////////////////////
+    //     for base_source in 0..coeffs_and_vars.len() {
+    //         for previous_aux in 0..v {
+    //             solver.add_clause([
+    //                 -get_v_composition(v, base_source),
+    //                 -get_v_composition(v, coeffs_and_vars.len() + previous_aux),
+    //                 -subexpressions_var[previous_aux][base_source],
+    //             ]);
+    //         }
+    //     }
 
-        for prev1 in 0..v {
-            for prev2 in (prev1 + 1)..v {
-                for subexpr in 0..coeffs_and_vars.len() {
-                    solver.add_clause([
-                        -get_v_composition(v, coeffs_and_vars.len() + prev1),
-                        -get_v_composition(v, coeffs_and_vars.len() + prev2),
-                        -subexpressions_var[prev1][subexpr],
-                        -subexpressions_var[prev2][subexpr],
-                    ]);
-                }
-            }
-        }
-    }
+    //     for prev1 in 0..v {
+    //         for prev2 in (prev1 + 1)..v {
+    //             for subexpr in 0..coeffs_and_vars.len() {
+    //                 solver.add_clause([
+    //                     -get_v_composition(v, coeffs_and_vars.len() + prev1),
+    //                     -get_v_composition(v, coeffs_and_vars.len() + prev2),
+    //                     -subexpressions_var[prev1][subexpr],
+    //                     -subexpressions_var[prev2][subexpr],
+    //                 ]);
+    //             }
+    //         }
+    //     }
+    // }
 
     // Each expression at the end just has 1 variable
     for e in 0..rows_expr {
@@ -2754,7 +2897,7 @@ fn solve_cluster_cadical(
     let _ = cluster_id;
     let _ = constraints_ids;
 
-    // Variables del modelo que necesitaremos para reconstruirlo y mostrarlo.
+    //Model variables to reconstruct the solution if SAT is found
     let mut model_variables = Vec::new();
 
     model_variables.extend(vars_composition.iter().copied());
@@ -2776,17 +2919,13 @@ fn solve_cluster_cadical(
     }
 
     // Eliminates duplicate info
-    model_variables.sort_unstable();
-    model_variables.dedup();
+    // model_variables.sort_unstable();
+    // model_variables.dedup();
 
     let mut best_k = None;
     let mut best_model: Option<std::collections::HashMap<i32, bool>> = None;
 
-    cadical_log!(
-        "[Cadical] Cluster {} -> Greedy solution uses k = {}",
-        cluster_id,
-        bound
-    );
+    cadical_log!("[Cadical] Cluster {} -> Greedy solution uses k = {}", cluster_id, bound);
 
     if bound > 1 {
         for k in (0..bound).rev() {
@@ -2809,9 +2948,7 @@ fn solve_cluster_cadical(
                     // Guardamos el modelo completo que necesitamos para reconstruir.
                     let model: std::collections::HashMap<i32, bool> = model_variables
                         .iter()
-                        .map(|&variable| {
-                            (variable, solver.value(variable).unwrap_or(false))
-                        })
+                        .map(|&variable| (variable, solver.value(variable).unwrap_or(false)))
                         .collect();
 
                     best_k = Some(k);
@@ -2824,7 +2961,6 @@ fn solve_cluster_cadical(
                     // Como la búsqueda es decreciente, si ya tenemos un SAT,
                     // este UNSAT demuestra que el último SAT encontrado es el mejor.
                     break;
-
                 }
 
                 None => {
@@ -2839,6 +2975,7 @@ fn solve_cluster_cadical(
         (Some(k), Some(model)) => ClusterSolution::Sat(SatClusterModel {
             k,
             model,
+            greedy_solution: greedy_solution.clone(),
             coeffs_and_vars,
             vars_composition,
             expr_use_vars,
@@ -2847,10 +2984,7 @@ fn solve_cluster_cadical(
             rows_vars,
             cols_vars,
         }),
-        _ => ClusterSolution::Greedy {
-            bound,
-            solution: greedy_solution,
-        },
+        _ => ClusterSolution::Greedy { bound, solution: greedy_solution },
     };
 
     // Si encontramos algún modelo SAT, reconstruimos utilizando el modelo guardado.
@@ -2863,9 +2997,11 @@ fn solve_cluster_cadical(
     SolvedCluster { solution, log: cadical_log_buffer }
 }
 
-        // let is_selected = |variable: i32| {
-        //     model.get(&variable).copied().unwrap_or(false)
-        // };
+fn record_definition(auxiliary: usize, non_linear_map: &SignalToConstraints, auxiliary_constraint_ids: &mut BTreeMap<usize, usize>) {
+    if let Some(&definition_id) = non_linear_map.get(&auxiliary).and_then(|ids| ids.back()) {
+        auxiliary_constraint_ids.insert(auxiliary, definition_id);
+    }
+}
 
 fn apply_cluster_solution(
     storage: &mut ConstraintStorage,
@@ -2877,108 +3013,39 @@ fn apply_cluster_solution(
     field: &BigInt,
     cluster_id: usize,
     auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
-    cadical_output: &mut dyn IoWrite,
     solution: ClusterSolution,
 ) {
-
-    macro_rules! cadical_log {
-        ($($argument:tt)*) => {
-            writeln!(cadical_output, $($argument)*)
-                .expect("Failed to write CaDiCaL SAT log to output")
-         };
-    }
-
-        // let created_variables = (0..rows_vars)
-        //     .filter(|v| {
-        //         (0..cols_vars).any(|c| {
-        //             is_selected(vars_composition[*v * cols_vars + c])
-        //         })
-        //     })
-        //     .count();
-
     match solution {
         ClusterSolution::NoAuxiliaries => {}
 
-        ClusterSolution::Sat(SatClusterModel {
-            k,
-            model,
-            coeffs_and_vars,
-            vars_composition,
-            expr_use_vars,
-            rows_expr,
-            cols_expr,
-            rows_vars,
-            cols_vars,
-        }) => {
-
-            let get_expr_uses = |r: usize, c: usize| expr_use_vars[r * cols_expr + c];
-            let get_v_composition = |r: usize, c: usize| vars_composition[r * cols_vars + c];
-
-            // Si encontramos algún modelo SAT, reconstruimos utilizando el modelo guardado.
-            cadical_log!(
-                "[Cadical] Cluster {} -> Best SAT found with k = {}",
-                cluster_id, k
+        ClusterSolution::Sat(sat_model) => {
+            println!(
+                "[Cadical] Cluster {} -> Applying SAT solution with k = {}",
+                cluster_id, sat_model.k
             );
 
-            let is_selected = |variable: i32| {
-                model.get(&variable).copied().unwrap_or(false)
-            };
-
-        // let mut model_aux_signals = vec![None; rows_vars];
-        // let mut reconstructed_expressions: Vec<BTreeMap<usize, BigInt>> = cluster
-        //     .iter()
-        //     .map(|&expression_id| expression[expression_id].1.clone())
-        //     .collect();
-
-        // for v in 0..rows_vars {
-        //     let selected_sources: Vec<usize> = (0..cols_vars)
-        //         .filter(|c| {
-        //             is_selected(vars_composition[v * cols_vars + *c])
-            let created_variables = (0..rows_vars)
-                .filter(|v| {
-                    (0..cols_vars).any(|c| {
-                        is_selected(vars_composition[*v * cols_vars + c])
-                    })
-                    })
-                .count();
-
+            let SatClusterModel {
+                model,
+                coeffs_and_vars,
+                vars_composition,
+                expr_use_vars,
+                rows_expr,
+                cols_expr,
+                rows_vars,
+                cols_vars,
+                ..
+            } = sat_model;
+            let is_selected = |variable: i32| model.get(&variable).copied().unwrap_or(false);
             let mut model_aux_signals = vec![None; rows_vars];
-            let mut reconstructed_expressions: Vec<BTreeMap<usize, BigInt>> = cluster
-                .iter()
-                .map(|&expression_id| expression[expression_id].1.clone())
-                .collect();
-
-            // if selected_sources.is_empty() {
-            //     continue;
-            // }
-
-            // assert_eq!(
-            //     selected_sources.len(),
-            //     2,
-            //     "An auxiliary variable must use exactly two sources"
-            // );
 
             for v in 0..rows_vars {
                 let selected_sources: Vec<usize> = (0..cols_vars)
-                    .filter(|c| {
-                        is_selected(vars_composition[v * cols_vars + *c])
-                    })
+                    .filter(|&c| is_selected(vars_composition[v * cols_vars + c]))
                     .collect();
 
-                if selected_sources.is_empty() { continue; }
-
-            // let signal_a = if selected_sources[0] < coeffs_and_vars.len() {
-            //     coeffs_and_vars[selected_sources[0]]
-            // } else {
-            //     model_aux_signals[selected_sources[0] - coeffs_and_vars.len()]
-            //         .unwrap_or_else(|| panic!("Auxiliary source has not been reconstructed"))
-            // };
-            // let signal_b = if selected_sources[1] < coeffs_and_vars.len() {
-            //     coeffs_and_vars[selected_sources[1]]
-            // } else {
-            //     model_aux_signals[selected_sources[1] - coeffs_and_vars.len()]
-            //         .unwrap_or_else(|| panic!("Auxiliary source has not been reconstructed"))
-            // };
+                if selected_sources.is_empty() {
+                    continue;
+                }
 
                 assert_eq!(
                     selected_sources.len(),
@@ -2986,333 +3053,92 @@ fn apply_cluster_solution(
                     "An auxiliary variable must use exactly two sources"
                 );
 
-                let signal_a = if selected_sources[0] < coeffs_and_vars.len() {
-                    coeffs_and_vars[selected_sources[0]]
-                } else {
-                    model_aux_signals[selected_sources[0] - coeffs_and_vars.len()]
-                        .unwrap_or_else(|| panic!("Auxiliary source has not been reconstructed"))
-                };
-                let signal_b = if selected_sources[1] < coeffs_and_vars.len() {
-                    coeffs_and_vars[selected_sources[1]]
-                } else {
-                    model_aux_signals[selected_sources[1] - coeffs_and_vars.len()]
-                        .unwrap_or_else(|| panic!("Auxiliary source has not been reconstructed"))
-                };
-
-            // Find an expression that uses this auxiliary, directly or through a later
-            // auxiliary, and still contains both sources after earlier substitutions.
-            // let target_expression = (0..rows_expr)
-            //     .find(|&e| {
-            //         let mut pending = vec![v];
-            //         let mut visited = vec![false; rows_vars];
-
-                let target_expression = (0..rows_expr)
-                    .find(|&e| {
-                        let mut pending = vec![v];
-                        let mut visited = vec![false; rows_vars];
-                        
-                        while let Some(current) = pending.pop() {
-                            if visited[current] {
-                                continue;
-                            }
-                            visited[current] = true;
-
-                            if is_selected(get_expr_uses(e, current)) {
-                                let coeffs = &reconstructed_expressions[e];
-                                if coeffs
-                                    .get(&signal_a)
-                                    .map_or(false, |coeff| coeff != &BigInt::from(0))
-                                    && coeffs
-                                        .get(&signal_b)
-                                        .map_or(false, |coeff| coeff != &BigInt::from(0))
-                                {
-
-                                    return true;
-                                }
-                            }
-
-                            for next in (current + 1)..rows_vars {
-                                if is_selected(get_v_composition(next, coeffs_and_vars.len() + current)) {
-                                    pending.push(next);
-                                }
-                            }
+                let source =
+                    |column: usize, model_aux_signals: &[Option<usize>]| -> (usize, BigInt) {
+                        if column < coeffs_and_vars.len() {
+                            coeffs_and_vars[column].clone()
+                        } else {
+                            let previous_aux = column - coeffs_and_vars.len();
+                            (model_aux_signals[previous_aux].unwrap(), BigInt::from(1))
                         }
+                    };
 
-                        false
-                    });
+                let (signal_a, coeff_a) = source(selected_sources[0], &model_aux_signals);
+                let (signal_b, coeff_b) = source(selected_sources[1], &model_aux_signals);
+                let mut pair = (signal_a, signal_b, coeff_a, coeff_b);
 
-                if target_expression.is_none() {
-                    cadical_log!(
-                        "[Cadical] Cluster {} -> Auxiliary {}",
-                        cluster_id,
-                        v
-                    );
-
-                    cadical_log!(
-                        "  Sources: {} and {}",
-                        signal_a,
-                        signal_b
-                    );
-
-                    for e in 0..rows_expr {
-                        let direct_uses: Vec<usize> = (0..rows_vars)
-                            .filter(|&current| is_selected(get_expr_uses(e, current)))
-                            .collect();
-
-                        cadical_log!(
-                            "  Expression {}: direct auxiliaries = {:?}, contains A = {}, contains B = {}",
-                            e,
-                            direct_uses,
-                            reconstructed_expressions[e].contains_key(&signal_a),
-                            reconstructed_expressions[e].contains_key(&signal_b)
-                        );
-                    }
-
-                    for next in (v + 1)..rows_vars {
-                        if is_selected(get_v_composition(
-                            next,
-                            coeffs_and_vars.len() + v
-                        )) {
-                            cadical_log!(
-                                "  Auxiliary {} uses auxiliary {}",
-                                next,
-                                v
-                            );
-                        }
-                    }
+                if pair.0 > pair.1 {
+                    std::mem::swap(&mut pair.0, &mut pair.1);
+                    std::mem::swap(&mut pair.2, &mut pair.3);
                 }
-
-                let Some(target_expression) = target_expression else {
-                    cadical_log!(
-                        "[Cadical] Cluster {} -> Cannot materialize auxiliary {}: \
-                        no expression contains both sources {} and {}",
-                        cluster_id,
-                        v,
-                        signal_a,
-                        signal_b    
-                    );
-                    return;
-                };
-
-                let expr_coeffs = &reconstructed_expressions[target_expression];
-                let raw_coeff_a = expr_coeffs[&signal_a].clone();
-                let raw_coeff_b = expr_coeffs[&signal_b].clone();
-
-                let ratio = modular_arithmetic::div(&raw_coeff_b, &raw_coeff_a, field)
-                    .unwrap_or_else(|_| {
-                        panic!(
-                            "Cannot calculate ratio for selected sources in cluster {}",
-                            cluster_id
-                        )
-                    });
-
-                let pair = (
-                    signal_a,
-                    signal_b,
-                    BigInt::from(1),
-                    ratio,
-                );
 
                 let is_new_auxiliary = !aux_signals.contains_key(&pair);
-
-                let (auxiliary, modified_constraint_ids) =
-                    apply_pair_to_cluster(
-                        storage,
-                        cluster,
-                        expression,
-                        pair.clone(),
-                        aux_signals,
-                        next_aux,
-                        non_linear_map,
-                        field,
-                    );
-
-            // println!(
-            //     "Modified constraints for auxiliary {}: {:?}",
-            //     v,
-            //     modified_constraint_ids
-            // );
-
-                if modified_constraint_ids.is_empty() {
-                    cadical_log!(
-                        "[Cadical] Cluster {} -> Cannot materialize auxiliary {}: \
-                        apply_pair_to_cluster modified no constraints ({} and {})",
-                        cluster_id,
-                        v,
-                        signal_a,
-                        signal_b
-                    );
-                    return;
-                }
-
-                // for reconstructed_expression in &mut reconstructed_expressions {
-                //     replace_pair_in_expression(
-                //         reconstructed_expression,
-                //         &pair,
-                //         auxiliary,
-                //         field,
-                //     );
-                // }
-
-                for (e, reconstructed_expression) in
-                    reconstructed_expressions.iter_mut().enumerate()
-                {
-                    if replace_pair_in_expression(
-                        reconstructed_expression,
-                        &pair,
-                        auxiliary,
-                        field,
-                    ) {
-                        cadical_log!(
-                            "[Cadical] Cluster {} -> Auxiliary {} also replaced expression {}",
-                            cluster_id,
-                            auxiliary,
-                            e
-                        );
-                    }
-                }
-
-                // for e in 0..rows_expr {
-                //     // Solo sustituimos en expresiones que usan DIRECTAMENTE
-                //     // el auxiliar actual según el modelo SAT.
-                //     if !is_selected(get_expr_uses(e, v)) {
-                //         continue;
-                //     }
-
-                //     replace_pair_in_expression(
-                //         &mut reconstructed_expressions[e],
-                //         &pair,
-                //         auxiliary,
-                //         field,
-                //     );
-                // }
+                let (auxiliary, _) = apply_pair_to_cluster(
+                    storage,
+                    cluster,
+                    expression,
+                    pair,
+                    aux_signals,
+                    next_aux,
+                    non_linear_map,
+                    field,
+                );
 
                 if is_new_auxiliary {
-                    let definition_id = storage
-                        .get_ids()
-                        .last()
-                        .copied()
-                        .expect(
-                            "new auxiliary must have a defining constraint",
-                        );
-
-                    auxiliary_constraint_ids.insert(
-                        auxiliary,
-                        definition_id,
-                    );
+                    if let Some(definition_id) = storage.get_ids().last().copied() {
+                        record_definition(auxiliary, non_linear_map, auxiliary_constraint_ids);
+                    }
                 }
 
                 model_aux_signals[v] = Some(auxiliary);
             }
 
-        // ------------------------------------------------------------
-        // Mostrar el modelo encontrado
-        // ------------------------------------------------------------
+            let created_variables = (0..rows_vars)
+                .filter(|&v| {
+                    (0..cols_vars).any(|c| is_selected(vars_composition[v * cols_vars + c]))
+                })
+                .count();
 
             if created_variables > 0 {
-                cadical_log!("New constraints:");
-
-                let mut introduced = 0;
-
-                for v in 0..created_variables {
-                    let mut terms = Vec::new();
-
-                    for c in 0..cols_vars {
-                        if !is_selected(
-                            vars_composition[v * cols_vars + c],
-                        ) {
-                            continue;
-                        }
-
-                        if c < coeffs_and_vars.len() {
-                            let signal = &coeffs_and_vars[c];
-
-                            terms.push(format!("x{}", signal));
-                        } else {
-                            let previous_aux =
-                                c - coeffs_and_vars.len();
-
-                            terms.push(format!(
-                                "x{}",
-                                model_aux_signals[previous_aux].unwrap()
-                            ));
-                        }
-                    }
-
-                    if !terms.is_empty() {
-                        let auxiliary = model_aux_signals[v].unwrap();
-
-                        cadical_log!(
-                            "  x{} = {}",
-                            auxiliary,
-                            terms.join(" + ")
-                        );
-
-                        introduced += 1;
-                    }
-                }
-
-                cadical_log!(
-                    "Introduced variables ({}):",
-                    introduced
-                );
-
-                for v in 0..created_variables {
-                    cadical_log!(
-                        "  x{}",
-                        model_aux_signals[v].unwrap()
-                    );
-                }
-
-                cadical_log!("Transformed expressions:");
-
+                println!("Transformed expressions:");
                 for e in 0..rows_expr {
                     let expression_id = cluster[e];
                     let mut terms = Vec::new();
-
-                    if let Some(constant) =
-                        expression[expression_id].1.get(&0)
-                    {
+                    if let Some(constant) = expression[expression_id].1.get(&0) {
                         if constant != &BigInt::from(0) {
                             terms.push(constant.to_string());
                         }
                     }
-
                     for v in 0..rows_vars {
-                        if is_selected(
-                            expr_use_vars[e * cols_expr + v],
-                        ) {
-                            terms.push(format!(
-                                "x{}",
-                                model_aux_signals[v].unwrap()
-                            ));
+                        if is_selected(expr_use_vars[e * cols_expr + v]) {
+                            terms.push(format!("x{}", model_aux_signals[v].unwrap()));
                         }
                     }
-
-                    cadical_log!(
-                        "  expression {}: {}",
-                        expression_id,
-                        terms.join(" + ")
-                    );
+                    println!("  expression {}: {}", expression_id, terms.join(" + "));
                 }
             }
         }
 
-        ClusterSolution::Greedy { bound, solution: greedy_solution } => {
-            cadical_log!(
+        ClusterSolution::Greedy { bound, solution } => {
+            println!(
                 "[Cadical] Cluster {} -> No SAT model below greedy k = {}; applying greedy solution",
-                cluster_id,
-                bound
+                cluster_id, bound
             );
 
-            let mut greedy_expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = cluster
-                .iter()
-                .map(|&expression_id| expression[expression_id].clone())
-                .collect();
-            let local_cluster: Vec<usize> = (0..greedy_expressions.len()).collect();
+            let mut greedy_expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> =
+                cluster.iter().map(|&expression_id| expression[expression_id].clone()).collect();
+
+            let mut signal_index: HashMap<usize, BTreeSet<usize>> = HashMap::new();
+            for (id, (_, terms, _)) in greedy_expressions.iter().enumerate() {
+                for &signal in terms.keys() {
+                    signal_index.entry(signal).or_default().insert(id);
+                }
+            }
+
+            // let local_cluster: Vec<usize> = (0..greedy_expressions.len()).collect();
             let mut simulated_auxiliaries = BTreeMap::new();
 
-            for (simulated_pair, simulated_auxiliary) in greedy_solution {
+            for (simulated_pair, simulated_auxiliary) in solution {
                 let mut signal_a = simulated_auxiliaries
                     .get(&simulated_pair.0)
                     .copied()
@@ -3321,8 +3147,8 @@ fn apply_cluster_solution(
                     .get(&simulated_pair.1)
                     .copied()
                     .unwrap_or(simulated_pair.1);
-                let mut coeff_a = simulated_pair.2.clone();
-                let mut coeff_b = simulated_pair.3.clone();
+                let mut coeff_a = simulated_pair.2;
+                let mut coeff_b = simulated_pair.3;
 
                 if signal_a > signal_b {
                     std::mem::swap(&mut signal_a, &mut signal_b);
@@ -3331,9 +3157,16 @@ fn apply_cluster_solution(
 
                 let pair = (signal_a, signal_b, coeff_a, coeff_b);
                 let is_new_auxiliary = !aux_signals.contains_key(&pair);
+                let candidates: Vec<usize> =
+                    match (signal_index.get(&pair.0), signal_index.get(&pair.1)) {
+                        (Some(with_a), Some(with_b)) => {
+                            with_a.intersection(with_b).copied().collect()
+                        }
+                        _ => Vec::new(),
+                    };
                 let (auxiliary, modified_constraint_ids) = apply_pair_to_cluster(
                     storage,
-                    &local_cluster,
+                    &candidates,
                     &greedy_expressions,
                     pair.clone(),
                     aux_signals,
@@ -3349,16 +3182,22 @@ fn apply_cluster_solution(
                 simulated_auxiliaries.insert(simulated_auxiliary, auxiliary);
 
                 if is_new_auxiliary {
-                    let definition_id = storage
-                        .get_ids()
-                        .last()
-                        .copied()
-                        .expect("new greedy auxiliary must have a defining constraint");
-                    auxiliary_constraint_ids.insert(auxiliary, definition_id);
+                    record_definition(auxiliary, non_linear_map, auxiliary_constraint_ids);
                 }
 
-                for (_, reconstructed_expression, _) in &mut greedy_expressions {
-                    replace_pair_in_expression(reconstructed_expression, &pair, auxiliary, field);
+                // for (_, reconstructed_expression, _) in &mut greedy_expressions {
+                //     replace_pair_in_expression(reconstructed_expression, &pair, auxiliary, field);
+                // }
+                for id in candidates {
+                    let terms = &mut greedy_expressions[id].1;
+                    if replace_pair_in_expression(terms, &pair, auxiliary, field) {
+                        for signal in [pair.0, pair.1] {
+                            if let Some(ids) = signal_index.get_mut(&signal) {
+                                ids.remove(&id);
+                            }
+                        }
+                        signal_index.entry(auxiliary).or_default().insert(id);
+                    }
                 }
             }
         }
@@ -3375,29 +3214,664 @@ fn variables_optimization_cadical(
     field: &BigInt,
     cluster_id: usize,
     auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
-    cadical_output: &mut dyn IoWrite,
-    greedy_solution: Vec<((usize, usize, BigInt, BigInt), usize)>
 ) {
+    let mut constraints_ids = Vec::new();
+    let mut coeffs_and_vars: Vec<(usize, BigInt)> = Vec::new();
 
-    let solved = solve_cluster_cadical(expression, cluster, field, cluster_id, greedy_solution);
+    for &expression_id in cluster {
+        let constraint_id = expression[expression_id].0;
 
-    cadical_output
-        .write_all(solved.log.as_bytes())
-        .expect("Failed to write CaDiCaL SAT log to output");
-    apply_cluster_solution(
-        storage,
-        expression,
-        cluster,
-        aux_signals,
-        next_aux,
-        non_linear_map,
-        field,
-        cluster_id,
-        auxiliary_constraint_ids,
-        cadical_output,
-        solved.solution,
-    );
+        if !constraints_ids.contains(&constraint_id) {
+            constraints_ids.push(constraint_id);
+        }
+
+        for (var, coeff) in &expression[expression_id].1 {
+            if *var == 0 || coeff == &BigInt::from(0) {
+                continue;
+            }
+
+            let pair = (*var, coeff.clone());
+
+            if !coeffs_and_vars.contains(&pair) {
+                coeffs_and_vars.push(pair);
+            }
+        }
+    }
+
+    let mut vars_per_expression: Vec<Vec<bool>> = Vec::new();
+
+    for &expression_id in cluster {
+        let expression_coeffs = &expression[expression_id].1;
+        let mut v = Vec::new();
+
+        for (var, coeff) in &coeffs_and_vars {
+            let present = expression_coeffs.get(var) == Some(coeff);
+            v.push(present);
+        }
+
+        vars_per_expression.push(v);
+    }
+
+    // let mut bound = cluster.len();
+
+    // for &expression_id in cluster {
+    //     bound += expression[expression_id].2;
+    // }
+
+    let greedy_solution = greedy_variables_upper_bound(expression, cluster, field);
+    let bound = greedy_solution.len();
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let mut solver: CadicalSolver<CadicalTimeout> = CadicalSolver::default();
+    solver.set_callbacks(Some(CadicalTimeout::new_with_state(300.0, Arc::clone(&timed_out))));
+
+    // SAT variable 1 == TRUE and -1 == FALSE
+    solver.add_clause([1]);
+    let mut next_sat_var: i32 = 2;
+
+    // Create a new SAT var
+    macro_rules! new_sat_var {
+        () => {{
+            let var = next_sat_var;
+            next_sat_var += 1;
+            var
+        }};
+    }
+
+    // Create a SAT var equivalent to the conjunction
+    macro_rules! sat_and {
+        ($lits:expr) => {{
+            let lits: Vec<i32> = $lits;
+            if lits.is_empty() {
+                1
+            } else if lits.len() == 1 {
+                lits[0]
+            } else {
+                let result = new_sat_var!();
+                for lit in &lits {
+                    solver.add_clause([-result, *lit]);
+                }
+                let mut clause = vec![result];
+
+                for lit in &lits {
+                    clause.push(-*lit);
+                }
+                solver.add_clause(clause);
+                result
+            }
+        }};
+    }
+
+    macro_rules! sat_or {
+        ($lits:expr) => {{
+            let lits: Vec<i32> = $lits;
+
+            if lits.is_empty() {
+                -1
+            } else if lits.len() == 1 {
+                lits[0]
+            } else {
+                let result = new_sat_var!();
+
+                for lit in &lits {
+                    solver.add_clause([-*lit, result]);
+                }
+
+                let mut clause = vec![-result];
+
+                for lit in &lits {
+                    clause.push(*lit);
+                }
+
+                solver.add_clause(clause);
+
+                result
+            }
+        }};
+    }
+
+    macro_rules! sat_xor {
+        ($a:expr, $b:expr) => {{
+            let a = $a;
+            let b = $b;
+
+            let result = new_sat_var!();
+
+            solver.add_clause([a, b, -result]);
+            solver.add_clause([-a, -b, -result]);
+            solver.add_clause([a, -b, result]);
+            solver.add_clause([-a, b, result]);
+
+            result
+        }};
+    }
+
+    let rows_expr = cluster.len();
+    let cols_expr = bound;
+    let mut expr_use_vars = Vec::new();
+
+    for e in 0..rows_expr {
+        for c in 0..cols_expr {
+            let var = new_sat_var!();
+            expr_use_vars.push(var);
+        }
+    }
+
+    let get_expr_uses = |r: usize, c: usize| expr_use_vars[r * cols_expr + c];
+
+    let rows_vars = bound;
+    let cols_vars = coeffs_and_vars.len() + bound;
+
+    let mut vars_composition = Vec::new();
+
+    for v in 0..rows_vars {
+        for c in 0..cols_vars {
+            let var = new_sat_var!();
+            vars_composition.push(var);
+        }
+    }
+
+    let get_v_composition = |r: usize, c: usize| vars_composition[r * cols_vars + c];
+
+    // non_empty
+    let mut row_nonempty = Vec::new();
+
+    for v in 0..rows_vars {
+        let mut lits = Vec::new();
+
+        for c in 0..cols_vars {
+            lits.push(get_v_composition(v, c));
+        }
+
+        row_nonempty.push(sat_or!(lits));
+    }
+
+    // Empty or formed with exactly 2 variables
+    for v in 0..rows_vars {
+        // At most 2 variables
+        for c in 0..cols_vars {
+            let c_used = get_v_composition(v, c);
+
+            for c_next in c + 1..cols_vars {
+                let c_next_used = get_v_composition(v, c_next);
+                for c_not in c_next + 1..cols_vars {
+                    let c_not_used = get_v_composition(v, c_not);
+                    solver.add_clause([-c_used, -c_next_used, -c_not_used]);
+                }
+            }
+        }
+
+        // At least 2
+        for c in 0..cols_vars {
+            let current = get_v_composition(v, c);
+            let mut another_used = Vec::new();
+
+            for other_c in 0..cols_vars {
+                if other_c != c {
+                    another_used.push(get_v_composition(v, other_c));
+                }
+            }
+
+            let another_used = sat_or!(another_used);
+            solver.add_clause([-row_nonempty[v], -current, another_used]);
+        }
+
+        // If non empty, it is used by someone
+        let mut used_by_another_var = Vec::new();
+
+        for next_var in (v + 1)..rows_vars {
+            let uses_v = get_v_composition(next_var, coeffs_and_vars.len() + v);
+
+            used_by_another_var.push(uses_v);
+        }
+
+        let mut used_by_final_expr = Vec::new();
+
+        for e in 0..rows_expr {
+            let uses_v = get_expr_uses(e, v);
+            used_by_final_expr.push(uses_v);
+        }
+
+        let mut used_by_someone = used_by_another_var;
+        used_by_someone.extend(used_by_final_expr);
+
+        let used_by_someone = sat_or!(used_by_someone);
+
+        solver.add_clause([-row_nonempty[v], used_by_someone]);
+
+        // Cannot exist 2 variables with the same composition
+        for next in (v + 1)..rows_vars {
+            let mut different = Vec::new();
+
+            for c in 0..cols_vars {
+                let comp_v = get_v_composition(v, c);
+                let comp_next = get_v_composition(next, c);
+
+                different.push(sat_xor!(comp_v, comp_next));
+            }
+
+            let different = sat_or!(different);
+            solver.add_clause([-row_nonempty[v], different]);
+        }
+
+        // First appear the variables that only use factors.
+        let mut uses_another_var = Vec::new();
+
+        for c in coeffs_and_vars.len()..v {
+            let comp_v = get_v_composition(v, c);
+            uses_another_var.push(comp_v);
+        }
+
+        let uses_another_var = sat_or!(uses_another_var);
+
+        for next in (v + 1)..rows_vars {
+            let mut next_var_uses_another_var = Vec::new();
+            let mut next_is_empty = Vec::new();
+
+            for c in coeffs_and_vars.len()..next {
+                let comp_next = get_v_composition(next, c);
+                next_var_uses_another_var.push(comp_next);
+                next_is_empty.push(-comp_next);
+            }
+
+            let next_var_uses_another_var = sat_or!(next_var_uses_another_var);
+            let next_is_empty = sat_and!(next_is_empty);
+
+            solver.add_clause([-uses_another_var, next_is_empty, next_var_uses_another_var]);
+        }
+
+        // Two terms with the same variables cannot be used in the same variable.
+        for first in 0..coeffs_and_vars.len() {
+            for second in (first + 1)..coeffs_and_vars.len() {
+                if coeffs_and_vars[first].0 == coeffs_and_vars[second].0 {
+                    solver
+                        .add_clause([-get_v_composition(v, first), -get_v_composition(v, second)]);
+                }
+            }
+        }
+    }
+
+    // Empty vars
+    let mut empty = Vec::new();
+
+    for v in 0..rows_vars {
+        empty.push(-row_nonempty[v]);
+    }
+
+    // Ordered by maximum column
+    for var in 0..rows_vars.saturating_sub(1) {
+        for c in 0..cols_vars {
+            let mut clause = Vec::new();
+            clause.push(-get_v_composition(var, c));
+
+            for k in c..cols_vars {
+                clause.push(get_v_composition(var + 1, k));
+            }
+
+            clause.push(empty[var + 1]);
+            solver.add_clause(clause);
+        }
+    }
+
+    // Each new variable can only use previous variables and cannot use itself to create a new variable.
+    for v in 0..rows_vars {
+        for c in (coeffs_and_vars.len() + v)..cols_vars {
+            solver.add_clause([-get_v_composition(v, c)]);
+        }
+    }
+
+    // Empty vars at the end of the matrix
+    for v in 0..rows_vars.saturating_sub(1) {
+        solver.add_clause([row_nonempty[v], -row_nonempty[v + 1]]);
+    }
+
+    let mut subexpressions_var: Vec<Vec<i32>> = Vec::new();
+
+    for v in 0..rows_vars {
+        let mut sub_vars: Vec<i32> = Vec::new();
+
+        for subexpr in 0..coeffs_and_vars.len() {
+            let mut contains_terms = Vec::new();
+
+            contains_terms.push(get_v_composition(v, subexpr));
+
+            for prev_v in 0..v {
+                let uses_prev = get_v_composition(v, coeffs_and_vars.len() + prev_v);
+                let prev_contains = subexpressions_var[prev_v][subexpr];
+                let uses_subexpr_through_prev = sat_and!(vec![uses_prev, prev_contains]);
+
+                contains_terms.push(uses_subexpr_through_prev);
+            }
+
+            let contains_subexpr = sat_or!(contains_terms);
+
+            sub_vars.push(contains_subexpr);
+        }
+
+        subexpressions_var.push(sub_vars);
+    }
+
+    for e in 0..rows_expr {
+        for subexpr in 0..coeffs_and_vars.len() {
+            let mut used_terms = Vec::new();
+
+            for v in 0..rows_vars {
+                let used_by_expr = get_expr_uses(e, v);
+                let contains_subexpr = subexpressions_var[v][subexpr];
+
+                let used = sat_and!(vec![used_by_expr, contains_subexpr]);
+
+                used_terms.push(used);
+            }
+
+            let used = sat_or!(used_terms);
+
+            if vars_per_expression[e][subexpr] {
+                solver.add_clause([used]);
+            } else {
+                solver.add_clause([-used]);
+            }
+        }
+    }
+
+    // Each expression at the end just has 1 variable
+    for e in 0..rows_expr {
+        for c in 0..cols_expr {
+            let used = get_expr_uses(e, c);
+
+            for next in c + 1..cols_expr {
+                solver.add_clause([-used, -get_expr_uses(e, next)]);
+            }
+        }
+    }
+
+    // An expression just uses non-empty variables.
+    for e in 0..rows_expr {
+        for v in 0..rows_vars {
+            let expr_uses_aux = get_expr_uses(e, v);
+            solver.add_clause([-expr_uses_aux, row_nonempty[v]]);
+        }
+    }
+
+    let mut model_variables = Vec::new();
+    model_variables.extend(vars_composition.iter().copied());
+    model_variables.extend(expr_use_vars.iter().copied());
+    model_variables.extend(row_nonempty.iter().copied());
+
+    for e in 0..rows_expr {
+        for v in 0..rows_vars {
+            model_variables.push(get_expr_uses(e, v));
+        }
+    }
+
+    for v in 0..rows_vars {
+        for curr in 0..rows_vars {
+            if curr < v {
+                model_variables.push(get_v_composition(v, coeffs_and_vars.len() + curr));
+            }
+        }
+    }
+
+    let mut best_k = bound;
+    let mut best_model: Option<std::collections::HashMap<i32, bool>> = None;
+
+    // Incremental minimization of auxiliary variables.
+    if bound > 1 {
+        for k in (0..bound).rev() {
+            let mut assumptions = Vec::new();
+
+            for v in 0..k {
+                assumptions.push(row_nonempty[v]);
+            }
+
+            for v in k..rows_vars {
+                assumptions.push(-row_nonempty[v]);
+            }
+
+            match solver.solve_with(assumptions) {
+                Some(true) => {
+                    println!("[Cadical] Cluster {} -> SAT with k = {}", cluster_id, k);
+                    best_k = k;
+                    best_model = Some(
+                        model_variables
+                            .iter()
+                            .map(|&variable| (variable, solver.value(variable).unwrap_or(false)))
+                            .collect(),
+                    );
+                }
+
+                Some(false) => {
+                    println!("Variable optimization: UNSAT with k = {}", k);
+                    break;
+                }
+
+                None => {
+                    println!("Variable optimization: UNKNOWN with k = {}", k);
+                    if timed_out.load(Ordering::Relaxed) {
+                        println!(
+                            "[Cadical] Cluster {} -> Timeout reached; applying the greedy solution",
+                            cluster_id
+                        );
+                        best_k = bound;
+                        best_model = None;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if best_k < bound {
+        let model = best_model.as_ref().expect("a SAT solution must include its model");
+        let is_selected = |variable: i32| model.get(&variable).copied().unwrap_or(false);
+
+        let created_variables = (0..rows_vars)
+            .filter(|v| (0..cols_vars).any(|c| is_selected(vars_composition[*v * cols_vars + c])))
+            .count();
+
+        let mut model_aux_signals = vec![None; rows_vars];
+
+        for v in 0..rows_vars {
+            let selected_sources: Vec<usize> = (0..cols_vars)
+                .filter(|c| is_selected(vars_composition[v * cols_vars + *c]))
+                .collect();
+
+            if selected_sources.is_empty() {
+                continue;
+            }
+
+            assert_eq!(
+                selected_sources.len(),
+                2,
+                "An auxiliary variable must use exactly two sources"
+            );
+
+            let source = |column: usize, model_aux_signals: &[Option<usize>]| {
+                if column < coeffs_and_vars.len() {
+                    (coeffs_and_vars[column].0, coeffs_and_vars[column].1.clone())
+                } else {
+                    let previous_aux = column - coeffs_and_vars.len();
+
+                    (model_aux_signals[previous_aux].unwrap(), BigInt::from(1))
+                }
+            };
+
+            let (signal_a, coeff_a) = source(selected_sources[0], &model_aux_signals);
+            let (signal_b, coeff_b) = source(selected_sources[1], &model_aux_signals);
+            let pair = (signal_a, signal_b, coeff_a, coeff_b);
+
+            let is_new_auxiliary = !aux_signals.contains_key(&pair);
+
+            let (auxiliary, _) = apply_pair_to_cluster(
+                storage,
+                cluster,
+                expression,
+                pair,
+                aux_signals,
+                next_aux,
+                non_linear_map,
+                field,
+            );
+
+            if is_new_auxiliary {
+                let definition_id = storage
+                    .get_ids()
+                    .last()
+                    .copied()
+                    .expect("new auxiliary must have a defining constraint");
+
+                auxiliary_constraint_ids.insert(auxiliary, definition_id);
+            }
+
+            model_aux_signals[v] = Some(auxiliary);
+        }
+
+        if created_variables > 0 {
+            println!("New constraints:");
+
+            let mut introduced = 0;
+
+            for v in 0..created_variables {
+                let mut terms = Vec::new();
+
+                for c in 0..cols_vars {
+                    if !is_selected(vars_composition[v * cols_vars + c]) {
+                        continue;
+                    }
+
+                    if c < coeffs_and_vars.len() {
+                        let (signal, coefficient) = &coeffs_and_vars[c];
+                        terms.push(format!("{} * x{}", coefficient, signal));
+                    } else {
+                        let previous_aux = c - coeffs_and_vars.len();
+                        terms.push(format!("x{}", model_aux_signals[previous_aux].unwrap()));
+                    }
+                }
+
+                if !terms.is_empty() {
+                    let auxiliary = model_aux_signals[v].unwrap();
+                    println!("  x{} = {}", auxiliary, terms.join(" + "));
+                    introduced += 1;
+                }
+            }
+
+            println!("Introduced variables ({}):", introduced);
+
+            for v in 0..created_variables {
+                println!("  x{}", model_aux_signals[v].unwrap());
+            }
+
+            println!("Transformed expressions:");
+
+            for e in 0..rows_expr {
+                let expression_id = cluster[e];
+                let mut terms = Vec::new();
+
+                if let Some(constant) = expression[expression_id].1.get(&0) {
+                    if constant != &BigInt::from(0) {
+                        terms.push(constant.to_string());
+                    }
+                }
+
+                for v in 0..rows_vars {
+                    if is_selected(expr_use_vars[e * cols_expr + v]) {
+                        terms.push(format!("x{}", model_aux_signals[v].unwrap()));
+                    }
+                }
+
+                println!("  expression {}: {}", expression_id, terms.join(" + "));
+            }
+        }
+    } else {
+        println!(
+            "[Cadical] Cluster {} -> No solution better than the greedy k = {}; applying greedy solution",
+            cluster_id,
+            bound
+        );
+
+        let mut greedy_expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> =
+            cluster.iter().map(|&expression_id| expression[expression_id].clone()).collect();
+        let local_cluster: Vec<usize> = (0..greedy_expressions.len()).collect();
+        let mut simulated_auxiliaries = BTreeMap::new();
+
+        for (simulated_pair, simulated_auxiliary) in greedy_solution {
+            let mut signal_a =
+                simulated_auxiliaries.get(&simulated_pair.0).copied().unwrap_or(simulated_pair.0);
+            let mut signal_b =
+                simulated_auxiliaries.get(&simulated_pair.1).copied().unwrap_or(simulated_pair.1);
+            let mut coeff_a = simulated_pair.2.clone();
+            let mut coeff_b = simulated_pair.3.clone();
+
+            if signal_a > signal_b {
+                std::mem::swap(&mut signal_a, &mut signal_b);
+                std::mem::swap(&mut coeff_a, &mut coeff_b);
+            }
+
+            let pair = (signal_a, signal_b, coeff_a, coeff_b);
+            let is_new_auxiliary = !aux_signals.contains_key(&pair);
+            let (auxiliary, modified_constraint_ids) = apply_pair_to_cluster(
+                storage,
+                &local_cluster,
+                &greedy_expressions,
+                pair.clone(),
+                aux_signals,
+                next_aux,
+                non_linear_map,
+                field,
+            );
+
+            assert!(
+                !modified_constraint_ids.is_empty(),
+                "Greedy pair must modify at least one constraint"
+            );
+            simulated_auxiliaries.insert(simulated_auxiliary, auxiliary);
+
+            if is_new_auxiliary {
+                if let Some(definition_id) = storage.get_ids().last().copied() {
+                    auxiliary_constraint_ids.insert(auxiliary, definition_id);
+                }
+            }
+
+            for (_, reconstructed_expression, _) in &mut greedy_expressions {
+                replace_pair_in_expression(reconstructed_expression, &pair, auxiliary, field);
+            }
+        }
+    }
 }
+
+// fn variables_optimization_cadical(
+//     storage: &mut ConstraintStorage,
+//     expression: &[(usize, BTreeMap<usize, BigInt>, usize)],
+//     cluster: &[usize],
+//     aux_signals: &mut BTreeMap<(usize, usize, BigInt, BigInt), usize>,
+//     next_aux: &mut usize,
+//     non_linear_map: &mut SignalToConstraints,
+//     field: &BigInt,
+//     cluster_id: usize,
+//     auxiliary_constraint_ids: &mut BTreeMap<usize, usize>,
+//     cadical_output: &mut dyn IoWrite,
+//     greedy_solution: Vec<((usize, usize, BigInt, BigInt), usize)>
+// ) {
+
+//     let solved = solve_cluster_cadical(expression, cluster, field, cluster_id, greedy_solution);
+
+//     cadical_output
+//         .write_all(solved.log.as_bytes())
+//         .expect("Failed to write CaDiCaL SAT log to output");
+//     // apply_cluster_solution(
+//     //     storage,
+//     //     expression,
+//     //     cluster,
+//     //     aux_signals,
+//     //     next_aux,
+//     //     non_linear_map,
+//     //     field,
+//     //     cluster_id,
+//     //     auxiliary_constraint_ids,
+//     //     cadical_output,
+//     //     solved.solution,
+//     // );
+// }
 
 const SAT_PROGRESS_MIN_CLUSTER_SIZE: usize = 10;
 const SAT_PARALLEL_MIN_BOUND: usize = 15;
@@ -3424,10 +3898,11 @@ fn solve_cadical_parallel<F>(
     let field = Arc::new(field.clone());
     let threads = sat_worker_threads();
 
-    let mut large_clusters = Vec::new();
-    let mut small_clusters = Vec::new();
+    // let mut large_clusters = Vec::new();
+    // let mut small_clusters = Vec::new();
+    let mut unprocessed_clusters = Vec::new();
 
-    println!("Calculating greedy bounds for cluster classification...");
+    // println!("Calculating greedy bounds for cluster classification...");
 
     for (id, cluster) in clusters.iter().enumerate() {
         let greedy_solution = greedy_variables_upper_bound(expressions, cluster, &field);
@@ -3448,133 +3923,210 @@ fn solve_cadical_parallel<F>(
         let bound = greedy_solution.len();
         let num_expressions = cluster.len();
 
-        let is_large = num_expressions >= SAT_PROGRESS_MIN_CLUSTER_SIZE || bound >= SAT_PARALLEL_MIN_BOUND;
+        // let is_large = num_expressions >= SAT_PROGRESS_MIN_CLUSTER_SIZE || bound >= SAT_PARALLEL_MIN_BOUND;
 
-        println!(
-            "Cluster {}: {} expressions, greedy bound = {} -> {}",
-            id,
-            num_expressions,
-            bound,
-            if is_large { "PARALLEL" } else { "SEQUENTIAL" }
-        );
+        // println!(
+        //     "Cluster {}: {} expressions, greedy bound = {} -> {}",
+        //     id,
+        //     num_expressions,
+        //     bound,
+        //     if is_large { "PARALLEL" } else { "SEQUENTIAL" }
+        // );
 
-        let entry = (id, greedy_solution);
+        // let entry = (id, greedy_solution);
 
-        if is_large {
-            large_clusters.push(entry);
-        } else {
-            small_clusters.push(entry);
-        }
+        // if is_large {
+        //     large_clusters.push(entry);
+        // } else {
+        //     small_clusters.push(entry);
+        // }
+        unprocessed_clusters.push((id, greedy_solution));
     }
 
-    large_clusters.sort_by_key(|(id, greedy)| {
-        std::cmp::Reverse(
-            std::cmp::max(clusters[*id].len(), greedy.len())
-        )
+    // large_clusters.
+    unprocessed_clusters.sort_by_key(|(id, greedy)| {
+        std::cmp::Reverse(std::cmp::max(clusters[*id].len(), greedy.len()))
     });
 
-    println!(
-        "CaDiCaL: {} large clusters (parallel), {} small clusters (sequential), {} threads",
-        large_clusters.len(),
-        small_clusters.len(),
-        threads
-    );
+    // println!(
+    //     "CaDiCaL: {} large clusters (parallel), {} small clusters (sequential), {} threads",
+    //     large_clusters.len(),
+    //     small_clusters.len(),
+    //     threads
+    // );
 
     // First big clusters in parallel
-    if !large_clusters.is_empty() {
-        let (cluster_tx, solved_rx) = mpsc::sync_channel(threads);
-        let pool = ThreadPool::new(threads);
+    // if !large_clusters.is_empty() {
+    let (cluster_tx, solved_rx) = mpsc::sync_channel(threads);
+    let pool = ThreadPool::new(threads);
 
-        for (id, greedy_solution) in large_clusters {
-            let cluster_tx = cluster_tx.clone();
-            let expressions = Arc::clone(expressions);
-            let clusters = Arc::clone(clusters);
-            let field = Arc::clone(&field);
+    for (id, greedy_solution) in unprocessed_clusters {
+        let cluster_tx = cluster_tx.clone();
+        let expressions = Arc::clone(expressions);
+        let clusters = Arc::clone(clusters);
+        let field = Arc::clone(&field);
 
-            let job = move || {
-                let num_expressions = clusters[id].len();
-                let bound = greedy_solution.len();
-                let started = std::time::Instant::now();
+        let job = move || {
+            let num_expressions = clusters[id].len();
+            let bound = greedy_solution.len();
+            let started = std::time::Instant::now();
 
-                println!(
-                    "Starting CaDiCaL cluster {} ({} expressions, bound = {})",
-                    id, num_expressions, bound
-                );
+            println!(
+                "Starting CaDiCaL cluster {} ({} expressions, bound = {})",
+                id, num_expressions, bound
+            );
 
-                let solved = solve_cluster_cadical(
-                    &expressions,
-                    &clusters[id],
-                    &field,
-                    id,
-                    greedy_solution,
-                );
+            let solved =
+                solve_cluster_cadical(&expressions, &clusters[id], &field, id, greedy_solution);
 
-                println!(
-                    "Finished CaDiCaL cluster {} ({} expressions, bound = {}) in {:.2?}",
-                    id,
-                    num_expressions,
-                    bound,
-                    started.elapsed()
-                );
+            println!(
+                "Finished CaDiCaL cluster {} ({} expressions, bound = {}) in {:.2?}",
+                id,
+                num_expressions,
+                bound,
+                started.elapsed()
+            );
 
-                cluster_tx.send((id, solved)).unwrap();
-            };
+            cluster_tx.send((id, solved)).unwrap();
+        };
 
-            ThreadPool::execute(&pool, job);
-        }
-
-        drop(cluster_tx);
-
-        // Consume results as they finish
-        for (id, solved) in solved_rx {
-            process_result(id, solved);
-        }
-
-        ThreadPool::join(&pool);
-
-        assert_eq!(
-            ThreadPool::panic_count(&pool),
-            0,
-            "A CaDiCaL cluster job panicked; see the panic message above"
-        );
-
-        println!("All large clusters finished");
+        ThreadPool::execute(&pool, job);
     }
 
-    // Then small clusters sequentially
-    println!(
-        "Starting {} small clusters sequentially",
-        small_clusters.len()
+    drop(cluster_tx);
+
+    // Consume results as they finish
+    for (id, solved) in solved_rx {
+        process_result(id, solved);
+    }
+
+    ThreadPool::join(&pool);
+
+    assert_eq!(
+        ThreadPool::panic_count(&pool),
+        0,
+        "A CaDiCaL cluster job panicked; see the panic message above"
     );
 
-    for (id, greedy_solution) in small_clusters {
-        let num_expressions = clusters[id].len();
-        let bound = greedy_solution.len();
-        let started = std::time::Instant::now();
+    // println!("All large clusters finished");
+    // }
 
-        println!(
-            "Starting small cluster {} ({} expressions, bound = {})",
-            id, num_expressions, bound
-        );
+    // Then small clusters sequentially
+    // println!(
+    //     "Starting {} small clusters sequentially",
+    //     small_clusters.len()
+    // );
 
-        let solved = solve_cluster_cadical(
-            expressions,
-            &clusters[id],
-            &field,
-            id,
-            greedy_solution,
-        );
+    // for (id, greedy_solution) in small_clusters {
+    //     let num_expressions = clusters[id].len();
+    //     let bound = greedy_solution.len();
+    //     let started = std::time::Instant::now();
 
-        process_result(id, solved);
+    //     println!(
+    //         "Starting small cluster {} ({} expressions, bound = {})",
+    //         id, num_expressions, bound
+    //     );
 
-        println!(
-            "Finished small cluster {} in {:.2?}",
-            id,
-            started.elapsed()
-        );
-    }
+    //     let solved = solve_cluster_cadical(
+    //         expressions,
+    //         &clusters[id],
+    //         &field,
+    //         id,
+    //         greedy_solution,
+    //     );
+
+    //     process_result(id, solved);
+
+    //     println!(
+    //         "Finished small cluster {} in {:.2?}",
+    //         id,
+    //         started.elapsed()
+    //     );
+    // }
 
     println!("All CaDiCaL clusters finished");
+}
+
+fn apply_naive_plonk(
+    storage: &mut ConstraintStorage,
+    auxiliary_signals: &mut BTreeMap<(usize, usize, BigInt, BigInt), usize>,
+    max_signal: &mut usize,
+    non_linear_map: &mut SignalToConstraints,
+    field: &BigInt,
+    with_reuse: bool,
+) {
+    let mut pending_ids: Vec<usize> = storage
+        .get_ids()
+        .into_iter()
+        .filter(|&id| !storage.read_constraint(id).unwrap().is_plonk())
+        .collect();
+
+    while let Some(constraint_id) = pending_ids.pop() {
+        loop {
+            let constraint = storage.read_constraint(constraint_id).unwrap();
+            if constraint.is_plonk() {
+                break;
+            }
+
+            let (expressions, _) = constraint.vars_to_solve_plonk_with_total();
+            let mut selected_pair = None;
+
+            for (expr, _) in expressions {
+                let expr_btree: BTreeMap<usize, BigInt> =
+                    expr.iter().map(|(signal, coeff)| (*signal, coeff.clone())).collect();
+                let pairs = get_expression_pairs(&expr_btree, field);
+                if let Some(first_pair) = pairs.into_iter().next() {
+                    selected_pair = Some(first_pair);
+                    break;
+                }
+            }
+
+            let Some(pair) = selected_pair else {
+                break;
+            };
+
+            if with_reuse {
+                // Reutiliza auxiliary_signals y sustituye en TODAS las constraints
+                let all_ids = storage.get_ids();
+                let mut expressions_snapshot = Vec::new();
+                for id in all_ids {
+                    let c = storage.read_constraint(id).unwrap();
+                    if !c.is_plonk() {
+                        expressions_snapshot.push((id, BTreeMap::new(), 0));
+                    }
+                }
+                let cluster_indices: Vec<usize> = (0..expressions_snapshot.len()).collect();
+                let (_, modified_ids) = apply_pair_to_cluster(
+                    storage,
+                    &cluster_indices,
+                    &expressions_snapshot,
+                    pair,
+                    auxiliary_signals,
+                    max_signal,
+                    non_linear_map,
+                    field,
+                );
+                if modified_ids.is_empty() {
+                    break;
+                }
+            } else {
+                // Sin reutilización: crea siempre una variable auxiliar nueva solo para esta constraint
+                let aux = *max_signal;
+                let mut c = storage.read_constraint(constraint_id).unwrap();
+                if c.replace_pair_with_auxiliary(pair.0, &pair.2, pair.1, &pair.3, aux, field) {
+                    c.normalize_constraint(field);
+                    storage.replace(constraint_id, c);
+
+                    let aux_constraint = create_aux_constraint(aux, &pair, field);
+                    let aux_id = storage.add_constraint(aux_constraint);
+                    non_linear_map.entry(aux).or_insert_with(LinkedList::new).push_back(aux_id);
+                    *max_signal += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 // fn export_expr_clusters_json(
@@ -4343,9 +4895,11 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
         // At this point call to normalize all constraints
         // // if we are in PLONK mode
 
-        let mut auxiliary_signals: BTreeMap<(usize, usize, BigInt, BigInt), usize> = BTreeMap::new();
+        let mut auxiliary_signals: BTreeMap<(usize, usize, BigInt, BigInt), usize> =
+            BTreeMap::new();
         let mut cadical_output: Option<fs::File> = None;
 
+        // Benchmark mode dispatch and CSV export are intentionally disabled.
         // Greedy optimization retained for comparison:
         if smp.apply_eager_plonk {
             let mut expressions_to_fix: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = Vec::new();
@@ -4358,10 +4912,8 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                     let (expressions, _) = constraint.vars_to_solve_plonk_with_total();
 
                     for (expr, num_vars) in expressions {
-                        let expr_btree: BTreeMap<usize, BigInt> = expr
-                            .iter()
-                            .map(|(signal, coeff)| (*signal, coeff.clone()))
-                            .collect();
+                        let expr_btree: BTreeMap<usize, BigInt> =
+                            expr.iter().map(|(signal, coeff)| (*signal, coeff.clone())).collect();
 
                         expressions_to_fix.push((i, expr_btree, num_vars));
                     }
@@ -4376,9 +4928,13 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
             println!("build_expr_clusters took: {:?}", start.elapsed());
 
             for initial_cluster in &clusters {
-                let initial_constraint_ids: BTreeSet<usize> = initial_cluster.iter().map(|&expression_id| expressions_to_fix[expression_id].0).collect();
-                
+                let initial_constraint_ids: BTreeSet<usize> = initial_cluster
+                    .iter()
+                    .map(|&expression_id| expressions_to_fix[expression_id].0)
+                    .collect();
+
                 let mut expressions: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = Vec::new();
+
                 let mut expression_ids_by_constraint: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
                 for &constraint_id in &initial_constraint_ids {
@@ -4388,12 +4944,19 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                         let (new_expressions, _) = constraint.vars_to_solve_plonk_with_total();
 
                         for (expression, num_vars) in new_expressions {
-                            let expression_btree: BTreeMap<usize, BigInt> = expression.iter().map(|(signal, coefficient)| (*signal, coefficient.clone())).collect();
+                            let expression_btree: BTreeMap<usize, BigInt> = expression
+                                .iter()
+                                .map(|(signal, coefficient)| (*signal, coefficient.clone()))
+                                .collect();
+
                             let expression_id = expressions.len();
 
                             expressions.push((constraint_id, expression_btree, num_vars));
 
-                            expression_ids_by_constraint.entry(constraint_id).or_insert_with(Vec::new).push(expression_id);
+                            expression_ids_by_constraint
+                                .entry(constraint_id)
+                                .or_insert_with(Vec::new)
+                                .push(expression_id);
                         }
                     }
                 }
@@ -4407,14 +4970,14 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                     expressions.len()
                 );
 
-                let mut active_expression_ids: BTreeSet<usize> = (0..expressions.len()).collect();
-                let initial_expression_ids: Vec<usize> = active_expression_ids.iter().copied().collect();
-                // let (mut pairs_by_expression, mut frequencies, mut pairs_by_frequency) = count_variable_pairs(&initial_expression_ids, &expressions, &field);
-                let (mut pairs_by_expression, mut occurences, mut pairs_by_frequency) = count_variable_pairs(&initial_expression_ids, &expressions, &field);
+                let mut active_expressions = expressions.len(); //BTreeSet<usize> = (0..expressions.len()).collect();
+                let initial_expression_ids: Vec<usize> = (0..expressions.len()).collect(); // active_expression_ids.iter().copied().collect();
+                                                                                           // let (mut pairs_by_expression, mut frequencies, mut pairs_by_frequency) = count_variable_pairs(&initial_expression_ids, &expressions, &field);
+                let (mut pairs_by_expression, mut occurences, mut pairs_by_frequency) =
+                    count_variable_pairs(&initial_expression_ids, &expressions, &field);
                 let mut finalizing_single_occurrence_pairs = false;
 
-                while !active_expression_ids.is_empty() {
-
+                while active_expressions > 0 {
                     let selected = if finalizing_single_occurrence_pairs {
                         select_any_occurrence_pair(&occurences).map(|(pair, _)| (pair, 1))
                     } else {
@@ -4425,9 +4988,7 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                         Some(candidate) => candidate,
                         None => {
                             if !finalizing_single_occurrence_pairs {
-                                println!(
-                                    "Finalizing single-occurrence pairs for this cluster"
-                                );
+                                //println!("Finalizing single-occurrence pairs for this cluster")
                                 finalizing_single_occurrence_pairs = true;
                                 continue;
                             }
@@ -4436,7 +4997,7 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                         }
                     };
 
-                    println!("Selected pair {:?} with frequency {}", pair, frequency);
+                    // println!("Selected pair {:?} with frequency {}", pair, frequency);
 
                     // let active_cluster: Vec<usize> = active_expression_ids.iter().copied().collect();
                     // Only the expressions that contain the pair, not the whole active cluster
@@ -4445,18 +5006,17 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                         .map(|expression_ids| expression_ids.iter().copied().collect())
                         .unwrap_or_default();
 
-                    let (_auxiliary, modified_constraint_ids) =
-                        apply_pair_to_cluster(
-                            &mut constraint_storage,
-                            //&active_cluster,
-                            &occurrence_ids,
-                            &expressions,
-                            pair,
-                            &mut auxiliary_signals,
-                            &mut max_signal,
-                            &mut non_linear_map,
-                            &field,
-                        );
+                    let (_auxiliary, modified_constraint_ids) = apply_pair_to_cluster(
+                        &mut constraint_storage,
+                        //&active_cluster,
+                        &occurrence_ids,
+                        &expressions,
+                        pair,
+                        &mut auxiliary_signals,
+                        &mut max_signal,
+                        &mut non_linear_map,
+                        &field,
+                    );
 
                     if modified_constraint_ids.is_empty() {
                         println!("No constraints were modified. Stopping cluster.");
@@ -4464,12 +5024,13 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                     }
 
                     for constraint_id in modified_constraint_ids {
-
                         // Eliminates old appearances of the replaced pair
-                        if let Some(old_expression_ids) = expression_ids_by_constraint.remove(&constraint_id) {
+                        if let Some(old_expression_ids) =
+                            expression_ids_by_constraint.remove(&constraint_id)
+                        {
                             for expression_id in old_expression_ids {
-
-                                active_expression_ids.remove(&expression_id);
+                                // active_expression_ids.remove(&expression_id);
+                                active_expressions -= 1;
 
                                 for old_pair in &pairs_by_expression[expression_id] {
                                     // remove_pair_frequency(old_pair, &mut frequencies, &mut pairs_by_frequency);
@@ -4490,15 +5051,18 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                             let (new_expressions, _) = constraint.vars_to_solve_plonk_with_total();
 
                             for (expression, num_vars) in new_expressions {
-                                let expression_btree: BTreeMap<usize, BigInt> =
-                                    expression.iter().map(|(signal, coefficient)| {(*signal, coefficient.clone())}).collect();
+                                let expression_btree: BTreeMap<usize, BigInt> = expression
+                                    .iter()
+                                    .map(|(signal, coefficient)| (*signal, coefficient.clone()))
+                                    .collect();
 
                                 let expression_id = expressions.len();
 
                                 expressions.push((constraint_id, expression_btree, num_vars));
 
                                 // Calculates only the pairs for this expression
-                                let new_pairs = get_expression_pairs(&expressions[expression_id].1, &field);
+                                let new_pairs =
+                                    get_expression_pairs(&expressions[expression_id].1, &field);
 
                                 for new_pair in &new_pairs {
                                     // add_pair_frequency(new_pair.clone(), &mut frequencies, &mut pairs_by_frequency);
@@ -4511,42 +5075,44 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                                 }
 
                                 pairs_by_expression.push(new_pairs);
-                                active_expression_ids.insert(expression_id);
+                                // active_expression_ids.insert(expression_id);
+                                active_expressions += 1;
 
-                                expression_ids_by_constraint.entry(constraint_id).or_insert_with(Vec::new).push(expression_id);
+                                expression_ids_by_constraint
+                                    .entry(constraint_id)
+                                    .or_insert_with(Vec::new)
+                                    .push(expression_id);
                             }
                         }
                     }
                 }
             }
-        }
-        else if smp.apply_sat_plonk {
+        } else if smp.apply_sat_plonk {
             let mut expressions_to_fix: Vec<(usize, BTreeMap<usize, BigInt>, usize)> = Vec::new();
             for i in constraint_storage.get_ids() {
                 let constraint = constraint_storage.read_constraint(i).unwrap();
                 if !constraint.is_plonk() {
                     let (expressions, _) = constraint.vars_to_solve_plonk_with_total();
                     for (expr, num_vars) in expressions {
-                        let expr_btree: BTreeMap<usize, BigInt> = expr.iter()
-                            .map(|(signal, coeff)| (*signal, coeff.clone()))
-                            .collect();
+                        let expr_btree: BTreeMap<usize, BigInt> =
+                            expr.iter().map(|(signal, coeff)| (*signal, coeff.clone())).collect();
 
                         expressions_to_fix.push((i, expr_btree, num_vars));
                     }
                 }
             }
 
-            let original_constraint_ids: BTreeSet<usize> =
-                expressions_to_fix.iter().map(|(constraint_id, _, _)| *constraint_id).collect();
-            let original_constraints: BTreeMap<usize, C> = original_constraint_ids
-                .into_iter()
-                .map(|constraint_id| {
-                    let constraint = constraint_storage
-                        .read_constraint(constraint_id)
-                        .expect("SAT input constraint must exist");
-                    (constraint_id, constraint)
-                })
-                .collect();
+            // let original_constraint_ids: BTreeSet<usize> =
+            //     expressions_to_fix.iter().map(|(constraint_id, _, _)| *constraint_id).collect();
+            // let original_constraints: BTreeMap<usize, C> = original_constraint_ids
+            //     .into_iter()
+            //     .map(|constraint_id| {
+            //         let constraint = constraint_storage
+            //             .read_constraint(constraint_id)
+            //             .expect("SAT input constraint must exist");
+            //         (constraint_id, constraint)
+            //     })
+            //     .collect();
 
             let start = Instant::now();
             println!("build_expr_clusters starts");
@@ -4557,44 +5123,30 @@ pub fn simplification(smp: &mut Simplifier) -> (ConstraintStorage, SignalMap, us
                 fs::File::create("output_32")
                     .expect("Could not create CaDiCaL SAT log file 'output'"),
             );
-            let mut auxiliary_constraint_ids : BTreeMap<usize, usize> = BTreeMap::new();
-            // let mut i = 0;
-            // for cluster in &clusters {
-                // variables_optimization(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field);
-                // variables_optimization_unsat_core(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field, i, &mut auxiliary_constraint_ids);
-                // variables_optimization_bitwuzla(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field, i, &mut auxiliary_constraint_ids);
-                // variables_optimization_cadical(&mut constraint_storage, &expressions_to_fix, cluster, &mut auxiliary_signals, &mut max_signal, &mut non_linear_map, &field, i, &mut auxiliary_constraint_ids, cadical_output.as_mut().expect("CaDiCaL SAT log file was not opened"));
-                // i += 1;
-            // }
-
+            let mut auxiliary_constraint_ids: BTreeMap<usize, usize> = BTreeMap::new();
             let expressions_to_fix = Arc::new(expressions_to_fix);
             let clusters = Arc::new(clusters);
-            solve_cadical_parallel(
-                &expressions_to_fix,
-                &clusters,
-                &field,
-                |i, solved| {
-                    let cadical_out = cadical_output.as_mut()
-                        .expect("CaDiCaL SAT log file was not opened");
+            solve_cadical_parallel(&expressions_to_fix, &clusters, &field, |i, solved| {
+                let cadical_out =
+                    cadical_output.as_mut().expect("CaDiCaL SAT log file was not opened");
 
-                    cadical_out.write_all(solved.log.as_bytes())
-                        .expect("Failed to write to CaDiCaL SAT log file");
+                cadical_out
+                    .write_all(solved.log.as_bytes())
+                    .expect("Failed to write to CaDiCaL SAT log file");
 
-                    apply_cluster_solution(
-                        &mut constraint_storage,
-                        &expressions_to_fix,
-                        &clusters[i],
-                        &mut auxiliary_signals,
-                        &mut max_signal,
-                        &mut non_linear_map,
-                        &field,
-                        i,
-                        &mut auxiliary_constraint_ids,
-                        &mut *cadical_out,
-                        solved.solution,
-                    );
-                },
-            );
+                apply_cluster_solution(
+                    &mut constraint_storage,
+                    &expressions_to_fix,
+                    &clusters[i],
+                    &mut auxiliary_signals,
+                    &mut max_signal,
+                    &mut non_linear_map,
+                    &field,
+                    i,
+                    &mut auxiliary_constraint_ids,
+                    solved.solution,
+                );
+            });
 
             restore_plonk_constraints(
                 &mut constraint_storage,
