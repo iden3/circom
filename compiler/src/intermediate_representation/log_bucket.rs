@@ -129,7 +129,7 @@ impl WriteC for LogBucket {
                 let print_c =
                     build_call(
                         "printf".to_string(), 
-                        vec![format!("\"{}\"", string_value)]
+                        vec!["\"%s\"".to_string(), format!("\"{}\"", string_value)]
                     );
                 log_c.push("{".to_string());
                 log_c.push(format!("{};", print_c));
@@ -158,5 +158,27 @@ impl WriteC for LogBucket {
         log_c.push(format!("{};", print_end_line));
         log_c.push("}".to_string());
         (log_c, "".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_string_is_not_used_as_printf_format() {
+        let message = "ratio: 100% %s %n";
+        let mut producer = CProducer::default();
+        producer.set_string_table(vec![message.to_string()]);
+        let bucket = LogBucket {
+            line: 0,
+            message_id: 0,
+            argsprint: vec![LogBucketArg::LogStr(0)],
+        };
+
+        let (code, _) = bucket.produce_c(&producer, None);
+
+        let expected = format!("printf(\"%s\",\"{}\");", message);
+        assert!(code.contains(&expected), "unexpected code: {:?}", code);
     }
 }
