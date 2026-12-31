@@ -607,6 +607,7 @@ fn split_return(stmt: Statement, id: usize) -> ReturnSplit {
         let return_meta = meta.clone();
         declaration_meta.get_mut_memory_knowledge().set_concrete_dimensions(lengths.clone());
         declaration_meta.get_mut_type_knowledge().set_reduces_to(TypeReduction::Variable);
+        substitution_meta.get_mut_memory_knowledge().set_concrete_dimensions(lengths.clone());
         substitution_meta.get_mut_type_knowledge().set_reduces_to(TypeReduction::Variable);
         variable_meta.get_mut_memory_knowledge().set_concrete_dimensions(lengths);
         variable_meta.get_mut_type_knowledge().set_reduces_to(TypeReduction::Variable);
@@ -777,9 +778,11 @@ fn rhe_array_case(stmt: Statement, stmts: &mut Vec<Statement>) {
     use Expression::{ArrayInLine, Number, UniformArray};
     use Statement::Substitution;
     if let Substitution { var, access, op, rhe, meta } = stmt {
+        // the positions that do not fit in the variable are not assigned
+        let length = meta.get_memory_knowledge().get_concrete_dimensions()[0];
         if let ArrayInLine { values, .. } = rhe {
             let mut index = 0;
-            for v in values {
+            for v in values.into_iter().take(length) {
                 let mut index_meta = meta.clone();
                 index_meta.get_mut_memory_knowledge().set_concrete_dimensions(vec![]);
                 let expr_index = Number(index_meta, BigInt::from(index));
@@ -803,7 +806,7 @@ fn rhe_array_case(stmt: Statement, stmts: &mut Vec<Statement>) {
                 unreachable!()
             };
             let mut index: usize = 0;
-            while index < usable_dimension {
+            while index < std::cmp::min(usable_dimension, length) {
                 let mut index_meta = meta.clone();
                 index_meta.get_mut_memory_knowledge().set_concrete_dimensions(vec![]);
                 let expr_index = Number(index_meta, BigInt::from(index));
