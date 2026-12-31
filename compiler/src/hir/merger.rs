@@ -489,13 +489,22 @@ fn link_declaration(stmt: &mut Statement, state: &State, env: &mut E) {
 
 fn link_substitution(stmt: &mut Statement, state: &State, env: &mut E) {
     use Statement::Substitution;
-    if let Substitution { access, rhe, .. } = stmt {
+    if let Substitution { meta, var, access, rhe, .. } = stmt {
         link_expression(rhe, state, env);
-        for acc in access {
+        let mut has_type = rhe.get_meta().get_memory_knowledge().get_concrete_dimensions().to_vec();
+        let mut inside_symbol = false;
+        for acc in access.iter_mut() {
             if let Access::ArrayAccess(e) = acc {
                 link_expression(e, state, env);
+            } else {
+                inside_symbol = true;
             }
         }
+        if !inside_symbol && rhe.is_array() {
+            // an inline array can be longer than the variable it is assigned to
+            has_type = env.get_variable(var).unwrap()[access.len()..].to_vec();
+        }
+        meta.get_mut_memory_knowledge().set_concrete_dimensions(has_type);
     }
 }
 
