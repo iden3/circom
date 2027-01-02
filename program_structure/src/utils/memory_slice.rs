@@ -290,10 +290,15 @@ impl<C: Clone> MemorySlice<C> {
         match MemorySlice::check_correct_dims(memory_slice, access, new_values, is_strict) {
             Result::Ok(_) => {
                 let mut cell = MemorySlice::get_initial_cell(memory_slice, access)?;
+                // If new_values has less dimensions, each value fills the remaining ones
+                let filled_dims = access.len() + new_values.route.len();
+                let repetitions: SliceCapacity = memory_slice.route[filled_dims..].iter().product();
 
                 for value in new_values.values.iter() {
-                    memory_slice.values[cell] = value.clone();
-                    cell += 1;
+                    for _i in 0..repetitions {
+                        memory_slice.values[cell] = value.clone();
+                        cell += 1;
+                    }
                 }
                 Result::Ok(())
             }
@@ -521,6 +526,24 @@ mod tests {
             }
         } else {
             assert!(false);
+        }
+    }
+    #[test]
+    fn memory_slice_single_value_insertion() {
+        let mut slice = U32Slice::new_with_route(&[3, 4], &0);
+        let single_value = U32Slice::new(&4);
+
+        let res = U32Slice::insert_values(&mut slice, &[1], &single_value, false);
+        assert!(res.is_ok());
+        for f in 0..3 {
+            for c in 0..4 {
+                let memory_result = U32Slice::get_reference_to_single_value(&slice, &[f, c]);
+                if let Result::Ok(val) = memory_result {
+                    assert_eq!(*val, if f == 1 { 4 } else { 0 });
+                } else {
+                    assert!(false);
+                }
+            }
         }
     }
 }
